@@ -9,9 +9,15 @@ constexpr int kWidth = 256;
 constexpr int kHeight = 192;
 constexpr int kCells = kWidth * kHeight;
 constexpr int kMaxCandidates = 16;
-constexpr int kMaxTracks = 8;
+constexpr int kMaxTracks = 12;        // Supports >= 6 concurrent locked humans + tentative slots (fits 4-bit owner nibble)
 constexpr int kKinematicWindow = 20;  // ~2.0 s at 10 Hz
 constexpr int kHistBins = 128;        // 2 cm per bin -> 2.56 m span
+
+// Post-step cell_flags layout exposed for zero-copy human/static voxel extraction.
+constexpr uint8_t kCellFlagFgSeed = 1u << 0;
+constexpr uint8_t kCellFlagMotion = 1u << 2;
+constexpr uint8_t kCellFlagMeasuredMatch = 1u << 3;
+constexpr int kCellOwnerShift = 4;
 
 struct Vec3f {
     float x = 0.0f;
@@ -104,6 +110,12 @@ struct Config {
     float planar_veto_max_rms_m = 0.024f;
     float planar_veto_min_inlier_25mm = 0.76f;
 
+    // Multi-person anti-adhesion splitting & global optimal bipartite association
+    bool enable_multi_person_split = true;
+    float split_min_horiz_span_m = 0.95f;
+    float split_min_peak_sep_m = 0.42f;
+    float split_guided_min_sep_m = 0.38f;
+
     // Helper: construct gravity_up from sensor mount pitch/roll in degrees
     // (pitch > 0 means sensor nose tilted downward toward floor).
     static Vec3f gravity_up_from_pitch_roll(float pitch_deg, float roll_deg);
@@ -124,6 +136,7 @@ enum class FallReason : uint8_t {
 
 struct TrackSnapshot {
     uint32_t track_id = 0;
+    int track_slot = -1;
     bool locked_human = false;
     bool measured_this_frame = false;
     int point_count = 0;
@@ -194,6 +207,10 @@ public:
 
     static constexpr size_t workspace_bytes() { return Workspace::total_bytes(); }
     static constexpr size_t tracker_object_bytes() { return sizeof(HumanTracker); }
+
+    Vec3f gravity_up() const { return g_up_; }
+    Vec3f u_axis() const { return u_axis_; }
+    Vec3f v_axis() const { return v_axis_; }
 
 private:
     struct Candidate {
@@ -316,10 +333,14 @@ private:
     };
 
     void rebuild_basis();
-    bool grow_cluster(uint16_t seed_cell, int retain_slot, uint16_t ref_mm,
-                      int candidate_index, Candidate& cand);
+    bool finalize_candidate_slice(int q_begin, int q_end, int retain_slot, bool from_retain,
+                                  int candidate_index, bool stamp_cells, Candidate& cand);
+    int grow_cluster_and_split(uint16_t seed_cell, int retain_slot, uint16_t ref_mm,
+                               float dt, Candidate* out_cands, int cand_count);
     bool upright_geometry(const Candidate& cand) const;
     float association_distance_squared(const Track& tr, const Candidate& cand, float dt) const;
+    void associate_group_optimal(bool locked_group, const Candidate* candidates, int cand_count,
+                                 float dt, uint8_t* cand_slots);
     void update_track_from_candidate(Track& tr, const Candidate& cand, float dt);
     void update_kinematics_and_fall(Track& tr, float dt, float observed_dt);
     void update_background(const uint8_t* candidate_owners);

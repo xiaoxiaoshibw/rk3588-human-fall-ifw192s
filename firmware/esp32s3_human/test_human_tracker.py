@@ -520,6 +520,167 @@ class TestEsp32S3HumanTracker(unittest.TestCase):
             self.assertTrue(t_long)
             self.assertEqual(t_long[0]["state"], "UNKNOWN", "prolonged missing echo must never fabricate UPRIGHT")
 
+    @staticmethod
+    def _make_multi_person_frame(people: list[dict], wall_dist_m: float = 6.0, pitch_deg: float = 26.0):
+        p = math.radians(pitch_deg)
+        cp, sp = math.cos(p), math.sin(p)
+
+        def w2s(wx: float, wy: float, wz: float) -> tuple[float, float, float]:
+            return (cp * wx - sp * wz, wy, sp * wx + cp * wz)
+
+        recs: list[tuple[int, float, float, float]] = []
+        # Dense background wall across wide field of view (cols 20..236, rows 55..140)
+        for r in range(55, 140):
+            wz = (100 - r) * 0.03 + 0.5
+            for c in range(20, 236):
+                wy = (128 - c) * 0.025
+                recs.append(((r << 8) | c, *w2s(wall_dist_m, wy, wz)))
+
+        for person in people:
+            wx = person["x"]
+            cy = person["y"]
+            z0 = person.get("z_bottom", 0.0)
+            z1 = person.get("z_top", 1.70)
+            half_w = person.get("half_w", 0.22)
+            r0 = int(person.get("r0", 72))
+            r1 = int(person.get("r1", 122))
+            c0 = int(person["c0"])
+            c1 = int(person["c1"])
+            nr = max(1, r1 - r0)
+            nc = max(1, c1 - c0)
+            curve_depth = float(person.get("curve_depth_m", 0.09))
+            for r in range(r0, r1 + 1):
+                frac_z = 1.0 - (r - r0) / nr
+                wz = z0 + frac_z * (z1 - z0)
+                for c in range(c0, c1 + 1):
+                    frac_y = ((c - c0) / nc) * 2.0 - 1.0
+                    wy = cy - frac_y * half_w
+                    sx, sy, sz = w2s(wx - curve_depth * math.sqrt(max(0.0, 1.0 - frac_y * frac_y)), wy, wz)
+                    recs.append(((r << 8) | c, sx, sy, sz))
+        return recs
+
+    def test_two_people_head_on_crossing_zero_id_swap(self):
+        # Two people walk toward each other along Y at slightly staggered depths (2.55 m & 2.95 m)
+        # and cross smoothly without swapping track IDs.
+        frames = [(0.1, self._make_multi_person_frame([]))] * 3
+        for i in range(42):
+            y_a = 1.45 - 0.070 * i     # Left -> Right
+            y_b = -1.45 + 0.070 * i    # Right -> Left
+            c_a = int(round(128 - y_a / 0.025))
+            c_b = int(round(128 - y_b / 0.025))
+            frames.append((0.1, self._make_multi_person_frame([
+                {"x": 2.55, "y": y_a, "z_bottom": 0.0, "z_top": 1.74, "half_w": 0.22, "c0": c_a - 7, "c1": c_a + 7},
+                {"x": 2.95, "y": y_b, "z_bottom": 0.0, "z_top": 1.66, "half_w": 0.22, "c0": c_b - 7, "c1": c_b + 7},
+            ])))
+
+        _, out = _run_host(frames, pitch_deg=26.0)
+        pre_tracks = [tr for tr in out[14]["tracks"] if tr["locked"] and tr["measured"]]
+        post_tracks = [tr for tr in out[-2]["tracks"] if tr["locked"] and tr["measured"]]
+        self.assertEqual(len(pre_tracks), 2, f"expected 2 locked before crossing, got {pre_tracks}")
+        self.assertEqual(len(post_tracks), 2, f"expected 2 locked after crossing, got {post_tracks}")
+        # Track starting at +Y (left) must end at -Y (right) with the SAME ID
+        pre_left = max(pre_tracks, key=lambda t: t["xyz_m"][1])
+        pre_right = min(pre_tracks, key=lambda t: t["xyz_m"][1])
+        post_by_id = {t["id"]: t for t in post_tracks}
+        self.assertIn(pre_left["id"], post_by_id)
+        self.assertIn(pre_right["id"], post_by_id)
+        self.assertLess(post_by_id[pre_left["id"]]["xyz_m"][1], -0.4, "person A should keep ID across crossing")
+        self.assertGreater(post_by_id[pre_right["id"]]["xyz_m"][1], 0.4, "person B should keep ID across crossing")
+
+    def test_two_people_side_by_side_close_anti_adhesion_split(self):
+        # Two people walk side-by-side at identical depth separated by only 0.62 m
+        # (adjacent columns touch -> single BFS blob unless anti-adhesion splitter separates them).
+        frames = [(0.1, self._make_multi_person_frame([]))] * 3
+        for i in range(22):
+            cur_x = 3.05 - 0.025 * i
+            base_y = -0.30 + 0.028 * i
+            y_a = base_y + 0.31
+            y_b = base_y - 0.31
+            c_a = int(round(128 - y_a / 0.025))
+            c_b = int(round(128 - y_b / 0.025))
+            # Make columns touch at exact same depth with a shoulder/hip bridge between both bodies
+            p_a = {"x": cur_x, "y": y_a, "z_bottom": 0.0, "z_top": 1.72, "half_w": 0.24, "c0": c_a - 10, "c1": c_a + 10}
+            p_b = {"x": cur_x, "y": y_b, "z_bottom": 0.0, "z_top": 1.68, "half_w": 0.24, "c0": c_b - 10, "c1": c_b + 10}
+            recs = self._make_multi_person_frame([p_a, p_b])
+            p = math.radians(26.0)
+            cp, sp = math.cos(p), math.sin(p)
+            c_lo = min(p_a["c1"], p_b["c1"])
+            c_hi = max(p_a["c0"], p_b["c0"])
+            for r in range(92, 112):
+                wz = (122 - r) / 50.0 * 1.70
+                for c in range(c_lo, c_hi + 1):
+                    wy = (128 - c) * 0.025
+                    recs.append(((r << 8) | c, cp * cur_x - sp * wz, wy, sp * cur_x + cp * wz))
+            frames.append((0.1, recs))
+
+        _, out = _run_host(frames, pitch_deg=26.0)
+        two_locked_frames = [
+            m["frame"] for m in out
+            if sum(1 for tr in m["tracks"] if tr["locked"] and tr["measured"]) >= 2
+        ]
+        self.assertGreaterEqual(len(two_locked_frames), 12, "side-by-side touching pair must split into 2 locked tracks")
+        final_locked = [tr for tr in out[-1]["tracks"] if tr["locked"] and tr["measured"]]
+        self.assertEqual(len(final_locked), 2)
+        self.assertNotEqual(final_locked[0]["id"], final_locked[1]["id"])
+
+    def test_three_people_concurrent_one_falls_two_stay_upright(self):
+        frames = [(0.1, self._make_multi_person_frame([]))] * 3
+        for i in range(48):
+            # Person 1 (left, walks steadily upright)
+            y1 = 1.45 - 0.018 * i
+            c1 = int(round(128 - y1 / 0.025))
+            p1 = {"x": 2.9, "y": y1, "z_bottom": 0.0, "z_top": 1.72, "half_w": 0.22, "c0": c1 - 8, "c1": c1 + 8}
+            # Person 3 (right, walks steadily upright)
+            y3 = -1.45 + 0.018 * i
+            c3 = int(round(128 - y3 / 0.025))
+            p3 = {"x": 3.0, "y": y3, "z_bottom": 0.0, "z_top": 1.68, "half_w": 0.22, "c0": c3 - 8, "c1": c3 + 8}
+            # Person 2 (center, walks in then falls rapidly at i=16..22 and stays down)
+            if i < 16:
+                y2 = -0.25 + min(0.30, i * 0.03)
+                c2 = int(round(128 - y2 / 0.025))
+                p2 = {"x": 2.6, "y": y2, "z_bottom": 0.0, "z_top": 1.70, "half_w": 0.23, "r0": 72, "r1": 122, "c0": c2 - 8, "c1": c2 + 8}
+            elif i < 22:
+                k = i - 16
+                top = [1.52, 1.22, 0.85, 0.50, 0.36, 0.35][k]
+                hw = 0.23 + k * 0.08
+                r0 = 72 + k * 7
+                ch = 8 + k * 2
+                p2 = {"x": 2.6, "y": 0.05, "z_bottom": 0.0, "z_top": top, "half_w": hw, "r0": r0, "r1": 122, "c0": 126 - ch, "c1": 126 + ch}
+            else:
+                p2 = {"x": 2.6, "y": 0.05, "z_bottom": 0.0, "z_top": 0.35, "half_w": 0.65, "r0": 107, "r1": 122, "c0": 108, "c1": 144}
+            frames.append((0.1, self._make_multi_person_frame([p1, p2, p3])))
+
+        _, out = _run_host(frames, pitch_deg=26.0)
+        end_tracks = [tr for tr in out[-1]["tracks"] if tr["locked"] and tr["measured"]]
+        self.assertEqual(len(end_tracks), 3, f"expected 3 concurrent locked tracks, got {end_tracks}")
+        states = sorted(tr["state"] for tr in end_tracks)
+        self.assertEqual(states, ["FALL_SUSPECTED", "UPRIGHT", "UPRIGHT"])
+
+    def test_six_concurrent_people_locked_simultaneously(self):
+        # Verify >= 6 concurrent people capacity in a single frame (6 non-overlapping walking lanes)
+        frames = [(0.1, self._make_multi_person_frame([], wall_dist_m=7.5))] * 3
+        lanes = [
+            (2.4, 2.00), (2.7, 1.20), (2.5, 0.40),
+            (2.8, -0.40), (2.6, -1.20), (2.9, -2.00),
+        ]
+        for i in range(18):
+            people = []
+            for idx, (bx, by) in enumerate(lanes):
+                # All 6 walk gently in parallel in their own lanes without colliding
+                y = by + 0.020 * i
+                x = bx - (0.015 * i if idx % 2 == 0 else -0.015 * i)
+                cc = int(round(128 - y / 0.025))
+                people.append({
+                    "x": x, "y": y, "z_bottom": 0.0, "z_top": 1.68 + (idx % 3) * 0.04,
+                    "half_w": 0.20, "r0": 72, "r1": 122, "c0": cc - 7, "c1": cc + 7,
+                })
+            frames.append((0.1, self._make_multi_person_frame(people, wall_dist_m=7.5)))
+
+        _, out = _run_host(frames, pitch_deg=26.0)
+        final_locked = [tr for tr in out[-1]["tracks"] if tr["locked"] and tr["measured"]]
+        self.assertEqual(len(final_locked), 6, f"expected 6 concurrent locked people, got {len(final_locked)}")
+        self.assertEqual(len({tr["id"] for tr in final_locked}), 6)
+
 
 if __name__ == "__main__":
     unittest.main()
