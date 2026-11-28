@@ -82,10 +82,13 @@ def pointcloud_rows(msg):
 def preview_rgb(frame):
     v = frame.valid
     rgb = np.zeros(v.shape + (3,), dtype=np.uint8)
-    t = np.clip((frame.range_m[v] - 0.1) * (1.0 / 7.9), 0.0, 1.0)
-    rgb[:, :, 0][v] = (255.0 * (1.0 - t)).astype(np.uint8)
-    rgb[:, :, 1][v] = (255.0 * (1.0 - np.abs(2.0 * t - 1.0))).astype(np.uint8)
-    rgb[:, :, 2][v] = (255.0 * t).astype(np.uint8)
+    if np.any(v):
+        t = np.clip((frame.range_m[v] - 0.1) * (1.0 / 7.9), 0.0, 1.0)
+        cols = np.empty((len(t), 3), dtype=np.uint8)
+        cols[:, 0] = (255.0 * (1.0 - t)).astype(np.uint8)
+        cols[:, 1] = (255.0 * (1.0 - np.abs(2.0 * t - 1.0))).astype(np.uint8)
+        cols[:, 2] = (255.0 * t).astype(np.uint8)
+        rgb[v] = cols
     return rgb[::-1, ::-1]
 
 

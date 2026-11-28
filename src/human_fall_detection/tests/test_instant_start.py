@@ -845,6 +845,44 @@ class InstantEngineServiceNodeIntegrationTests(unittest.TestCase):
         arr = np.arange(24, dtype=np.uint8).reshape(2, 4, 3)
         self.assertTrue(encode_png(arr, compress_level=1).startswith(b"\x89PNG\r\n\x1a\n"))
 
+    def test_planar_surface_veto_blocks_moving_flat_door_panel_and_is_switchable(self):
+        # Thin vertical flat door/curtain panel moving laterally (thickness 0.02m, width 0.72m, h 1.55m)
+        # Must be vetoed when enable_planar_surface_veto=True (default), and toggleable to False.
+        trk_on = InstantHumanTracker(
+            shape=self.grid.shape,
+            gravity_up=gravity_up_from_pitch_roll(26.0, 0.0),
+            settings={"enable_planar_surface_veto": True},
+            diagnostics=True,
+        )
+        trk_off = InstantHumanTracker(
+            shape=self.grid.shape,
+            gravity_up=gravity_up_from_pitch_roll(26.0, 0.0),
+            settings={"enable_planar_surface_veto": False},
+            diagnostics=False,
+        )
+        locks_on = 0
+        locks_off = 0
+        saw_planar_veto = False
+        for i in range(18):
+            boxes = [] if i < 3 else [(2.98, 3.00, -0.50 + 0.05 * (i - 3), 0.22 + 0.05 * (i - 3), 0.08, 1.63)]
+            frame, _ = _render_synthetic_frame(
+                self.grid, self.rays, self.binding,
+                pitch_deg=26.0, roll_deg=0.0, sensor_height_m=2.05, boxes=boxes,
+            )
+            ro = trk_on.step(frame, 100.0 + i * 0.104, i)
+            rf = trk_off.step(frame, 100.0 + i * 0.104, i)
+            if ro["tracking"]["target_track_id"] is not None:
+                locks_on += 1
+            if rf["tracking"]["target_track_id"] is not None:
+                locks_off += 1
+            det = ro.get("diagnostics_detail") or {}
+            for c in det.get("candidates") or []:
+                if c.get("upright_reject_reason") == "planar_sheet_veto":
+                    saw_planar_veto = True
+        self.assertEqual(locks_on, 0, "flat moving door panel must be vetoed by default")
+        self.assertTrue(saw_planar_veto, "expected explicit planar_sheet_veto reason code")
+        self.assertGreater(locks_off, 0, "disabling enable_planar_surface_veto should restore baseline behavior")
+
     def test_python38_ast_compatibility(self):
         for rel in (
             "src/human_fall_detection/core/range_image.py",
@@ -856,6 +894,8 @@ class InstantEngineServiceNodeIntegrationTests(unittest.TestCase):
             "src/human_fall_detection/core/range_engine.py",
             "src/human_fall_detection/core/range_service.py",
             "src/human_fall_detection/scripts/range_service_node.py",
+            "src/human_fall_detection/scripts/range_service_healthcheck.py",
+            "src/human_fall_detection/scripts/deploy_and_verify_release.py",
         ):
             src = (ROOT / rel).read_text(encoding="utf-8")
             ast.parse(src, filename=rel, feature_version=(3, 8))

@@ -384,29 +384,37 @@ def fit_low_plane_candidate(static_xyz, gravity_up, settings, max_tilt_deg):
             last_reason = "floor_band_too_sparse"
             continue
 
-        # 确定性 RANSAC（固定 3 点采样 + 倾斜门预筛）
+        # 确定性向量化 RANSAC（固定 3 点采样 + 倾斜门预筛，与逐迭代采样次序完全一致）
         m = len(band_pts)
         best_inliers = None
         best_count = 0
         cos_min = math.cos(math.radians(max_tilt_deg))
-        for _ in range(settings["ransac_iters"]):
-            tri = rng.randint(0, m, size=3)
-            p0, p1, p2 = band_pts[tri[0]], band_pts[tri[1]], band_pts[tri[2]]
-            n = np.cross(p1 - p0, p2 - p0)
-            nn = float(np.linalg.norm(n))
-            if nn < 1e-6:
-                continue
-            n = n / nn
-            if float(np.dot(n, g_up)) < 0.0:
-                n = -n
-            if float(np.dot(n, g_up)) < cos_min:
-                continue
-            d = -float(np.dot(n, p0))
-            inliers = np.abs(band_pts @ n + d) <= tol
-            cnt = int(inliers.sum())
-            if cnt > best_count:
-                best_count = cnt
-                best_inliers = inliers
+        tri = rng.randint(0, m, size=(settings["ransac_iters"], 3))
+        p0 = band_pts[tri[:, 0]]
+        p1 = band_pts[tri[:, 1]]
+        p2 = band_pts[tri[:, 2]]
+        ns = np.cross(p1 - p0, p2 - p0)
+        nns = np.linalg.norm(ns, axis=1)
+        good_n = nns >= 1e-6
+        if np.any(good_n):
+            ns_g = ns[good_n] / nns[good_n, None]
+            p0_g = p0[good_n]
+            dots_g = ns_g @ g_up
+            flip = dots_g < 0.0
+            if np.any(flip):
+                ns_g[flip] = -ns_g[flip]
+                dots_g[flip] = -dots_g[flip]
+            tilt_ok = dots_g >= cos_min
+            if np.any(tilt_ok):
+                ns_ok = ns_g[tilt_ok]
+                d_ok = -np.einsum("ij,ij->i", ns_ok, p0_g[tilt_ok])
+                # 单次矩阵乘评估全部合法假设（48x3 @ 3xM）
+                dists = np.abs(band_pts @ ns_ok.T + d_ok[None, :])
+                counts_r = (dists <= tol).sum(axis=0)
+                idx_best = int(np.argmax(counts_r))
+                if int(counts_r[idx_best]) > best_count:
+                    best_count = int(counts_r[idx_best])
+                    best_inliers = dists[:, idx_best] <= tol
 
         # 额外加入 gravity_up 初始假设作为候选，防止小斜率下随机漏检
         d0 = -float(np.median(band_pts @ g_up))

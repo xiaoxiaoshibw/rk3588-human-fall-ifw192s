@@ -45,8 +45,15 @@ class ScanGrid:
         self._sin_az = np.sin(az_rad).ravel()
         self._cos_el = np.cos(el_rad).ravel()
         self._sin_el = np.sin(el_rad).ravel()
+        self._cos_az32 = self._cos_az.astype(np.float32)
+        self._sin_az32 = self._sin_az.astype(np.float32)
+        self._cos_el32 = self._cos_el.astype(np.float32)
+        self._sin_el32 = self._sin_el.astype(np.float32)
         self._tan_tol_safe = (
             math.tan(math.radians(tolerance - 1e-6)) if tolerance > 1e-6 else -1.0
+        )
+        self._tan_tol_safe32 = (
+            np.float32(math.tan(math.radians(tolerance - 5e-4))) if tolerance > 1e-3 else np.float32(-1.0)
         )
         self._u_lut = None
         self._u_low = 0.0
@@ -81,7 +88,8 @@ class ScanGrid:
         digest.update(json.dumps(dict(shape=az.shape, tolerance_deg=tolerance), sort_keys=True).encode())
         self.sha256 = digest.hexdigest()
         for values in (az, el, self._keys, self._cells,
-                       self._cos_az, self._sin_az, self._cos_el, self._sin_el):
+                       self._cos_az, self._sin_az, self._cos_el, self._sin_el,
+                       self._cos_az32, self._sin_az32, self._cos_el32, self._sin_el32):
             values.flags.writeable = False
 
     @classmethod
@@ -89,7 +97,7 @@ class ScanGrid:
         return cls(np.loadtxt(Path(azimuth_path), delimiter=','),
                    np.loadtxt(Path(elevation_path), delimiter=','), tolerance_deg)
 
-    def decode(self, packed, binding, timings=None):
+    def decode(self, packed, binding, timings=None, compute_aux=True):
         """确定性最近回波；同距离取最小帧内行，所有排除行均保留。"""
         tick = time.perf_counter() if timings is not None else None
         def mark(name):
@@ -109,16 +117,24 @@ class ScanGrid:
         mark('decode_frombuffer_ms')
         xyz = np.lib.stride_tricks.as_strided(packed['x'], shape=(len(packed), 3),
                                             strides=(packed.strides[0], 4), writeable=False)
-        x = packed['x'].astype(np.float64)
-        y = packed['y'].astype(np.float64)
-        z = packed['z'].astype(np.float64)
+        x32 = packed['x']
+        y32 = packed['y']
+        z32 = packed['z']
         mark('decode_xyz_ms')
-        xy2 = x * x + y * y
-        ranges = np.sqrt(xy2 + z * z)
-        finite = np.isfinite(ranges)
-        positive = np.zeros(len(ranges), dtype=bool)
-        positive[finite] = ranges[finite] > 0.1
-        rings = packed['ring'].astype(np.int64)
+        with np.errstate(over='ignore', invalid='ignore'):
+            xy2_32 = x32 * x32 + y32 * y32
+            r2_32 = xy2_32 + z32 * z32
+            ranges32 = np.sqrt(r2_32)
+            finite = np.isfinite(ranges32)
+            positive = finite & (ranges32 > np.float32(0.1))
+        # Boundary guard: any point near 0.1m float32/64 rounding edge is verified in float64
+        near_edge = finite & (ranges32 >= np.float32(0.0999)) & (ranges32 <= np.float32(0.1001))
+        if near_edge.any():
+            ex = x32[near_edge].astype(np.float64)
+            ey = y32[near_edge].astype(np.float64)
+            ez = z32[near_edge].astype(np.float64)
+            positive[near_edge] = np.sqrt(ex * ex + ey * ey + ez * ez) > 0.1
+        rings = packed['ring']
         eligible = positive & (rings < self.shape[0])
         rows = np.flatnonzero(eligible)
         mark('decode_range_filter_ms')
@@ -128,38 +144,43 @@ class ScanGrid:
             unknown_rows = np.empty(0, dtype=np.int64)
             cells = np.empty(0, dtype=np.int64)
             mark('decode_lookup_ms')
-        elif self._u_lut is not None and self._tan_tol_safe > 0.0:
-            xr = x[rows]
-            yr = y[rows]
-            zr = z[rows]
-            rr = rings[rows]
-            rho = np.sqrt(xy2[rows])
+        elif self._u_lut is not None and self._tan_tol_safe32 > 0.0:
+            xr = x32[rows]
+            yr = y32[rows]
+            zr = z32[rows]
+            rr = rings[rows].astype(np.int32)
+            rho = np.sqrt(xy2_32[rows])
             denom = xr + rho
-            valid_u = denom > 1e-12
+            valid_u = denom > np.float32(1e-6)
             with np.errstate(divide='ignore', invalid='ignore'):
                 u = yr / denom
             u_finite = valid_u & np.isfinite(u)
-            bins = np.rint((np.where(u_finite, u, 0.0) - self._u_low) * self._inv_u_step).astype(np.int64)
+            bins = np.rint((np.where(u_finite, u, np.float32(0.0)) - np.float32(self._u_low)) * np.float32(self._inv_u_step)).astype(np.int32)
             in_lut = u_finite & (bins >= 0) & (bins < self._u_bins)
             mark('decode_angles_ms')
             columns = self._u_lut[rr, np.clip(bins, 0, self._u_bins - 1)]
             cells = rr * w_cols + np.maximum(columns, 0)
-            ca = self._cos_az[cells]
-            sa = self._sin_az[cells]
+            ca = self._cos_az32[cells]
+            sa = self._sin_az32[cells]
             dot_xy = xr * ca + yr * sa
             cross_xy = yr * ca - xr * sa
-            ce = self._cos_el[cells]
-            se = self._sin_el[cells]
+            ce = self._cos_el32[cells]
+            se = self._sin_el32[cells]
             dot_rz = rho * ce + zr * se
             cross_rz = zr * ce - rho * se
+            tol32 = self._tan_tol_safe32
             known = (
                 in_lut & (columns >= 0)
-                & (dot_xy > 0.0) & (np.abs(cross_xy) <= dot_xy * self._tan_tol_safe)
-                & (dot_rz > 0.0) & (np.abs(cross_rz) <= dot_rz * self._tan_tol_safe)
+                & (dot_xy > np.float32(0.0)) & (np.abs(cross_xy) <= dot_xy * tol32)
+                & (dot_rz > np.float32(0.0)) & (np.abs(cross_rz) <= dot_rz * tol32)
             )
             if not known.all():
                 bad = np.flatnonzero(~known)
-                xb, yb, zb, rb, rhob = xr[bad], yr[bad], zr[bad], rr[bad], rho[bad]
+                xb = xr[bad].astype(np.float64)
+                yb = yr[bad].astype(np.float64)
+                zb = zr[bad].astype(np.float64)
+                rb = rr[bad].astype(np.int64)
+                rhob = np.hypot(xb, yb)
                 az_b = np.degrees(np.arctan2(yb, xb))
                 el_b = np.degrees(np.arctan2(zb, rhob))
                 query = az_b + 360.0 * rb
@@ -176,16 +197,18 @@ class ScanGrid:
                     & (np.abs(self._az_flat[candidate] - az_b) <= self.tolerance_deg)
                     & (np.abs(self._el_flat[candidate] - el_b) <= self.tolerance_deg)
                 )
-                cells[bad[accepted]] = candidate[accepted]
+                cells[bad[accepted]] = candidate[accepted].astype(cells.dtype)
                 known[bad[accepted]] = True
             unknown_rows = rows[~known]
-            rows, cells = rows[known], cells[known]
+            rows, cells = rows[known], cells[known].astype(np.int64, copy=False)
             mark('decode_lookup_ms')
         else:
-            xr, yr, zr = x[rows], y[rows], z[rows]
-            rr = rings[rows]
+            xr = x32[rows].astype(np.float64)
+            yr = y32[rows].astype(np.float64)
+            zr = z32[rows].astype(np.float64)
+            rr = rings[rows].astype(np.int64)
             az = np.degrees(np.arctan2(yr, xr))
-            el = np.degrees(np.arctan2(zr, np.sqrt(xy2[rows])))
+            el = np.degrees(np.arctan2(zr, np.hypot(xr, yr)))
             mark('decode_angles_ms')
             query = az + 360.0 * rr
             right = np.minimum(np.searchsorted(self._keys, query), len(self._keys) - 1)
@@ -209,7 +232,12 @@ class ScanGrid:
         if len(cells):
             counts = np.bincount(cells, minlength=self._n_cells)
             if (counts > 1).any():
-                order = np.lexsort((rows, ranges[rows], cells))
+                # Tie-break duplicates using exact float64 range
+                xd = x32[rows].astype(np.float64)
+                yd = y32[rows].astype(np.float64)
+                zd = z32[rows].astype(np.float64)
+                r_dup = np.sqrt(xd * xd + yd * yd + zd * zd)
+                order = np.lexsort((rows, r_dup, cells))
                 ordered_cells = cells[order]
                 first = np.r_[True, ordered_cells[1:] != ordered_cells[:-1]]
                 duplicate_rows = rows[order[~first]]
@@ -218,18 +246,24 @@ class ScanGrid:
         source_rows = np.full(self.shape, -1, dtype=np.int64)
         valid = np.zeros(self.shape, dtype=bool)
         image = np.full(self.shape, np.nan)
-        intensity = np.full(self.shape, np.nan)
-        point_time = np.full(self.shape, np.nan)
         if len(cells):
             source_rows.ravel()[cells] = rows
             valid.ravel()[cells] = True
-            image.ravel()[cells] = ranges[rows]
-            intensity.ravel()[cells] = packed['intensity'][rows]
-            point_time.ravel()[cells] = packed['timestamp'][rows]
-        time_valid = np.isfinite(point_time)
-        n = time_valid.sum(axis=1)
-        row_time = np.full(self.shape[0], np.nan)
-        row_time[n > 0] = np.where(time_valid, point_time, 0).sum(axis=1)[n > 0] / n[n > 0]
+            image.ravel()[cells] = ranges32[rows].astype(np.float64)
+        if compute_aux:
+            intensity = np.full(self.shape, np.nan)
+            point_time = np.full(self.shape, np.nan)
+            if len(cells):
+                intensity.ravel()[cells] = packed['intensity'][rows]
+                point_time.ravel()[cells] = packed['timestamp'][rows]
+            time_valid = np.isfinite(point_time)
+            n = time_valid.sum(axis=1)
+            row_time = np.full(self.shape[0], np.nan)
+            row_time[n > 0] = np.where(time_valid, point_time, 0).sum(axis=1)[n > 0] / n[n > 0]
+        else:
+            intensity = None
+            point_time = None
+            row_time = None
         rejected = dict(nonfinite_rows=np.flatnonzero(~finite),
                         zero_or_near_rows=np.flatnonzero(finite & ~positive),
                         invalid_ring_rows=np.flatnonzero(positive & ~eligible),

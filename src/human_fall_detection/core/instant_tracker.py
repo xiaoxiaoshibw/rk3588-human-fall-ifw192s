@@ -95,6 +95,11 @@ DEFAULT_INSTANT_SETTINGS = {
     # 可选有名算法变体（Step 3 实验 A/B：经 16 段实测与 12 项对照验证后默认启用，仍支持显式关闭作基线对照）
     "enable_f0_body_completion": True,
     "enable_vertical_articulation_lock": True,
+    # 2026-11-28 轻量 O(N) 3D 平板/门帘硬否决（仅作用于直立初锁准入，实测 16 段零回退，~0.05 ms/帧）
+    "enable_planar_surface_veto": True,
+    "planar_veto_min_horiz_m": 0.35,
+    "planar_veto_max_rms_m": 0.024,
+    "planar_veto_min_inlier_25mm": 0.76,
 }
 
 
@@ -104,7 +109,7 @@ def resolve_instant_settings(settings=None):
         if k not in resolved:
             raise ValueError("unknown instant tracker setting: " + str(k))
         resolved[k] = v
-    bool_keys = ("enable_f0_body_completion", "enable_vertical_articulation_lock")
+    bool_keys = ("enable_f0_body_completion", "enable_vertical_articulation_lock", "enable_planar_surface_veto")
     for k in bool_keys:
         val = resolved[k]
         if not isinstance(val, bool):
@@ -572,6 +577,18 @@ class InstantHumanTracker:
         height_m = max(0.0, hp95 - hp05)
         horiz_span_m = max(u_span, v_span)
         aspect = height_m / max(horiz_span_m, 0.15)
+        center = xyz.mean(axis=0)
+        plane_rms_m = 1.0
+        plane_inlier_25mm = 0.0
+        if (cfg["enable_planar_surface_veto"]
+                and n >= cfg["human_min_lock_points"]
+                and horiz_span_m >= cfg["planar_veto_min_horiz_m"]):
+            d_xyz = xyz - center
+            cov3 = (d_xyz.T @ d_xyz) * (1.0 / float(n))
+            evals3, evecs3 = np.linalg.eigh(cov3)
+            plane_rms_m = math.sqrt(max(0.0, float(evals3[0])))
+            if plane_rms_m <= cfg["planar_veto_max_rms_m"]:
+                plane_inlier_25mm = float((np.abs(d_xyz @ evecs3[:, 0]) <= 0.025).mean())
         return {
             "point_count": n,
             "motion_points": motion_points,
@@ -582,7 +599,7 @@ class InstantHumanTracker:
             "c0": int(cs.min()),
             "r1": int(rs.max()),
             "c1": int(cs.max()),
-            "center": xyz.mean(axis=0),
+            "center": center,
             "cu": float(pu.mean()),
             "cv": float(pv.mean()),
             "ch": float(ph.mean()),
@@ -598,6 +615,8 @@ class InstantHumanTracker:
             "min_third_ratio": float(min_third) / float(max(1, inner_points)),
             "horiz_span_m": horiz_span_m,
             "aspect": aspect,
+            "plane_rms_m": plane_rms_m,
+            "plane_inlier_25mm": plane_inlier_25mm,
             "from_retain": retain_slot >= 0,
             "retain_track_slot": retain_slot,
             "cells": cells.astype(np.int32),
@@ -630,6 +649,11 @@ class InstantHumanTracker:
             return "iqr_ratio_below_min"
         if cand["min_third_ratio"] < cfg["human_min_third_ratio"]:
             return "min_third_below_min"
+        if (cfg["enable_planar_surface_veto"]
+                and cand["horiz_span_m"] >= cfg["planar_veto_min_horiz_m"]
+                and cand["plane_rms_m"] <= cfg["planar_veto_max_rms_m"]
+                and cand["plane_inlier_25mm"] >= cfg["planar_veto_min_inlier_25mm"]):
+            return "planar_sheet_veto"
         if ground_offset_m is not None:
             bottom_above = cand["h_p05"] + float(ground_offset_m)
             if bottom_above > cfg["ground_hanging_bottom_max_m"]:
@@ -1180,13 +1204,18 @@ class InstantHumanTracker:
 
         # 构造当前帧毫米距离图（仅对有效点做 rint/int32 转换，保持精确舍入边界）
         cur_mm = np.zeros(self.shape, dtype=np.int32)
-        valid_f = frame.valid & np.isfinite(frame.range_m)
-        if np.any(valid_f):
-            rm_mm = np.rint(frame.range_m[valid_f] * 1000.0)
-            in_rng = (rm_mm >= cfg["min_range_mm"]) & (rm_mm <= cfg["max_range_mm"])
-            cur_vals = np.zeros(len(rm_mm), dtype=np.int32)
-            cur_vals[in_rng] = rm_mm[in_rng].astype(np.int32)
-            cur_mm[valid_f] = cur_vals
+        v_idx = np.flatnonzero(frame.valid.ravel())
+        if len(v_idx):
+            rm_v = frame.range_m.ravel()[v_idx]
+            fin_v = np.isfinite(rm_v)
+            if not fin_v.all():
+                v_idx = v_idx[fin_v]
+                rm_v = rm_v[fin_v]
+            if len(rm_v):
+                rm_mm = np.rint(rm_v * 1000.0)
+                in_rng = (rm_mm >= cfg["min_range_mm"]) & (rm_mm <= cfg["max_range_mm"])
+                if np.any(in_rng):
+                    cur_mm.ravel()[v_idx[in_rng]] = rm_mm[in_rng].astype(np.int32)
         valid_cur = cur_mm > 0
 
         # 轨迹过期与断流清理

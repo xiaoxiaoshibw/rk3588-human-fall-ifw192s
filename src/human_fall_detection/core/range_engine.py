@@ -430,7 +430,7 @@ class RangeEngine:
     def _process_instant(self,packed,h,stamp,wire_sha256,received,started,costs,preview):
         """开机直接算 + 后台无感精修路径：免 50 帧空场、免阻塞地面拟合。"""
         stage = time.perf_counter()
-        frame = self.grid.decode(packed, binding_tuple(self.identity))
+        frame = self.grid.decode(packed, binding_tuple(self.identity), compute_aux=False)
         decode_ms = (time.perf_counter() - stage) * 1000.0
         stage = time.perf_counter()
 
