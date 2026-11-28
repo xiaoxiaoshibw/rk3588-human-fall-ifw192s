@@ -34,9 +34,9 @@ def _make_scene_frame(
         return (cp * wx - sp * wz, wy, sp * wx + cp * wz)
 
     recs: list[tuple[int, float, float, float]] = []
-    # Background wall on a 40x60 patch in grid center
-    for r in range(60, 140, 2):
-        for c in range(90, 170, 2):
+    # Background wall on a 80x80 patch in grid center (full density so walking leaves real wall behind)
+    for r in range(60, 140):
+        for c in range(90, 170):
             wy = (c - 130) * 0.03
             wz = (100 - r) * 0.03 + 0.5
             sx, sy, sz = world_to_sensor(wall_dist_m, wy, wz)
@@ -56,13 +56,15 @@ def _make_scene_frame(
         # Overwrite cells with person points (closer than wall -> nearest return wins)
         nr = max(1, r1 - r0)
         nc = max(1, c1 - c0)
+        curve_depth = float(person.get("curve_depth_m", 0.09))
         for r in range(r0, r1 + 1):
             frac_z = 1.0 - (r - r0) / nr
             wz = z0 + frac_z * (z1 - z0)
             for c in range(c0, c1 + 1):
                 frac_y = ((c - c0) / nc) * 2.0 - 1.0
                 wy = cy + frac_y * half_w
-                sx, sy, sz = world_to_sensor(wx, wy, wz)
+                # Realistic curved torso front depth profile unless explicitly 0.0 (flat panel test)
+                sx, sy, sz = world_to_sensor(wx - curve_depth * math.sqrt(max(0.0, 1.0 - frac_y * frac_y)), wy, wz)
                 recs.append(((r << 8) | c, sx, sy, sz))
 
     return recs
@@ -448,6 +450,75 @@ class TestEsp32S3HumanTracker(unittest.TestCase):
         _, out = _run_host(frames, pitch_deg=26.0)
         self.assertGreater(max(frame["candidates"] for frame in out), 0)
         self.assertEqual(len(_measured_locks(out)), 0)
+
+    def test_flat_moving_door_panel_is_vetoed(self):
+        # Full-density wall behind a perfectly flat moving door/curtain panel (width=0.60m, h=1.60m, rms=0)
+        p = math.radians(26.0)
+        cp, sp = math.cos(p), math.sin(p)
+
+        def w2s(wx: float, wy: float, wz: float) -> tuple[float, float, float]:
+            return (cp * wx - sp * wz, wy, sp * wx + cp * wz)
+
+        dense_wall = []
+        for r in range(60, 140):
+            wz = (100 - r) * 0.03 + 0.5
+            for c in range(90, 170):
+                wy = (c - 130) * 0.03
+                dense_wall.append(((r << 8) | c, *w2s(5.0, wy, wz)))
+
+        frames = [(0.1, dense_wall)] * 4
+        for i in range(18):
+            panel = list(dense_wall)
+            c0 = 110 + i
+            c1 = 130 + i
+            for r in range(72, 123):
+                wz = 0.05 + (1.0 - (r - 72) / 50.0) * 1.60
+                for c in range(c0, c1 + 1):
+                    wy = -0.35 + 0.045 * i + (((c - c0) / 20.0) * 2.0 - 1.0) * 0.30
+                    panel.append(((r << 8) | c, *w2s(2.6, wy, wz)))
+            frames.append((0.1, panel))
+        _, out = _run_host(frames, pitch_deg=26.0)
+        self.assertGreater(max(frame["candidates"] for frame in out), 0)
+        self.assertEqual(len(_measured_locks(out)), 0, "flat rigid moving door panel must be vetoed")
+
+    def test_prolonged_missing_echo_after_fall_outputs_unknown_never_upright(self):
+        frames = [(0.1, _make_scene_frame())] * 3
+        for i in range(14):
+            c_shift = min(10, i)
+            frames.append((0.1, _make_scene_frame(person={
+                "x": 2.6, "y": -0.3 + min(0.35, i * 0.04), "z_bottom": 0.0, "z_top": 1.70,
+                "half_w": 0.24, "r0": 72, "r1": 122, "c0": 112 + c_shift, "c1": 128 + c_shift,
+            })))
+        drop_tops = [1.55, 1.25, 0.85, 0.50, 0.36, 0.35]
+        for step_i, top in enumerate(drop_tops):
+            frames.append((0.1, _make_scene_frame(person={
+                "x": 2.6, "y": 0.05, "z_bottom": 0.0, "z_top": top, "half_w": 0.24 + step_i * 0.09,
+                "r0": 72 + step_i * 7, "r1": 122, "c0": 130 - (8 + step_i * 3), "c1": 130 + (8 + step_i * 3),
+            })))
+        for _ in range(16):
+            frames.append((0.1, _make_scene_frame(person={
+                "x": 2.6, "y": 0.05, "z_bottom": 0.0, "z_top": 0.35, "half_w": 0.72,
+                "r0": 107, "r1": 122, "c0": 107, "c1": 153,
+            })))
+        # Now inject 5 consecutive empty/missing-echo frames (> short_miss_frames=2)
+        miss_start = len(frames)
+        for _ in range(5):
+            frames.append((0.1, []))
+
+        _, out = _run_host(frames, pitch_deg=26.0)
+        # Before miss starts, target must be FALL_SUSPECTED
+        pre = [tr for tr in out[miss_start - 1]["tracks"] if tr["locked"] and tr["state"] == "FALL_SUSPECTED"]
+        self.assertTrue(pre, "expected FALL_SUSPECTED before prolonged missing echo")
+        # Short miss (frames +0, +1): holds FALL_SUSPECTED with measured=False
+        for off in (0, 1):
+            t_short = [tr for tr in out[miss_start + off]["tracks"] if tr["id"] == pre[0]["id"]]
+            self.assertEqual(t_short[0]["state"], "FALL_SUSPECTED")
+            self.assertFalse(t_short[0]["measured"])
+        # Prolonged miss (frames +2, +3, +4): MUST report UNKNOWN, NEVER UPRIGHT
+        for off in (2, 3, 4):
+            t_long = [tr for tr in out[miss_start + off]["tracks"] if tr["id"] == pre[0]["id"]]
+            self.assertTrue(t_long)
+            self.assertEqual(t_long[0]["state"], "UNKNOWN", "prolonged missing echo must never fabricate UPRIGHT")
 
 
 if __name__ == "__main__":

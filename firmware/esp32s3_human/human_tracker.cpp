@@ -49,6 +49,60 @@ inline int abs_diff_u16(uint16_t a, uint16_t b) {
     return a >= b ? static_cast<int>(a - b) : static_cast<int>(b - a);
 }
 
+// Closed-form Jacobi eigensolver for a 3x3 symmetric covariance matrix (zero heap).
+// Returns smallest eigenvalue >= 0 and stores corresponding unit eigenvector in out_normal.
+inline float min_eigen_sym3(float m00, float m01, float m02, float m11, float m12, float m22,
+                            Vec3f& out_normal) {
+    float a[3][3] = {
+        {m00, m01, m02},
+        {m01, m11, m12},
+        {m02, m12, m22},
+    };
+    float v[3][3] = {
+        {1.0f, 0.0f, 0.0f},
+        {0.0f, 1.0f, 0.0f},
+        {0.0f, 0.0f, 1.0f},
+    };
+    for (int iter = 0; iter < 15; ++iter) {
+        int p = 0, q = 1;
+        float max_off = std::fabs(a[0][1]);
+        if (std::fabs(a[0][2]) > max_off) { max_off = std::fabs(a[0][2]); p = 0; q = 2; }
+        if (std::fabs(a[1][2]) > max_off) { max_off = std::fabs(a[1][2]); p = 1; q = 2; }
+        if (max_off < 1e-10f) break;
+
+        const float apq = a[p][q];
+        const float tau = (a[q][q] - a[p][p]) / (2.0f * apq);
+        const float t = (tau >= 0.0f ? 1.0f : -1.0f) / (std::fabs(tau) + std::sqrt(1.0f + tau * tau));
+        const float c = 1.0f / std::sqrt(1.0f + t * t);
+        const float s = t * c;
+
+        const float app = a[p][p];
+        const float aqq = a[q][q];
+        a[p][p] = app - t * apq;
+        a[q][q] = aqq + t * apq;
+        a[p][q] = 0.0f;
+        a[q][p] = 0.0f;
+
+        const int r = 3 - p - q;
+        const float arp = a[r][p];
+        const float arq = a[r][q];
+        a[r][p] = a[p][r] = c * arp - s * arq;
+        a[r][q] = a[q][r] = s * arp + c * arq;
+
+        for (int k = 0; k < 3; ++k) {
+            const float vkp = v[k][p];
+            const float vkq = v[k][q];
+            v[k][p] = c * vkp - s * vkq;
+            v[k][q] = s * vkp + c * vkq;
+        }
+    }
+    int min_idx = 0;
+    if (a[1][1] < a[min_idx][min_idx]) min_idx = 1;
+    if (a[2][2] < a[min_idx][min_idx]) min_idx = 2;
+    out_normal = normalize3({v[0][min_idx], v[1][min_idx], v[2][min_idx]});
+    return a[min_idx][min_idx] > 0.0f ? a[min_idx][min_idx] : 0.0f;
+}
+
 }  // namespace
 
 Vec3f Config::gravity_up_from_pitch_roll(float pitch_deg, float roll_deg) {
@@ -81,13 +135,55 @@ const char* fall_reason_name(FallReason reason) {
 
 HumanTracker::HumanTracker(const Workspace& ws, const Config& cfg)
     : ws_(ws), cfg_(cfg) {
-    set_gravity_up(cfg_.gravity_up);
+    g_up_ = normalize3(cfg_.gravity_up);
+    rebuild_basis();
     reset();
 }
 
 void HumanTracker::set_gravity_up(Vec3f gravity_up) {
-    g_up_ = normalize3(gravity_up);
-    rebuild_basis();
+    const Vec3f new_g = normalize3(gravity_up);
+    if (dot3(new_g, g_up_) > 1.0f - 1e-7f) {
+        return;
+    }
+    const Vec3f old_g = g_up_;
+    const Vec3f ref = (std::fabs(new_g.x) < 0.8f) ? Vec3f{1.0f, 0.0f, 0.0f}
+                                                  : Vec3f{0.0f, 1.0f, 0.0f};
+    const Vec3f new_v = normalize3(cross3(new_g, ref));
+    const Vec3f new_u = normalize3(cross3(new_v, new_g));
+    const Vec3f delta_g = {new_g.x - old_g.x, new_g.y - old_g.y, new_g.z - old_g.z};
+
+    for (int t = 0; t < kMaxTracks; ++t) {
+        Track& tr = tracks_[t];
+        if (!tr.active) continue;
+        const float dh = dot3(tr.center, delta_g);
+        const float new_cu = dot3(tr.center, new_u);
+        const float new_cv = dot3(tr.center, new_v);
+        const float du = new_cu - tr.cu;
+        const float dv = new_cv - tr.cv;
+        tr.cu = new_cu;
+        tr.cv = new_cv;
+        tr.ch += dh;
+        tr.start_cu += du;
+        tr.start_cv += dv;
+        tr.motion.origin.x += du;
+        tr.motion.origin.y += dv;
+        if (!tr.locked_human) {
+            tr.motion.reset_vertical();
+        }
+        tr.h_p05 += dh;
+        tr.h_p50 += dh;
+        tr.h_p95 += dh;
+        if (tr.baseline_ready) {
+            tr.baseline_top_h += dh;
+        }
+        if (tr.filter_init) {
+            tr.f_top_h += dh;
+        }
+        tr.renewal_top_h += dh;
+    }
+    g_up_ = new_g;
+    u_axis_ = new_u;
+    v_axis_ = new_v;
 }
 
 void HumanTracker::rebuild_basis() {
@@ -359,6 +455,41 @@ bool HumanTracker::grow_cluster(uint16_t seed_cell, int retain_slot,
         static_cast<float>(min_third) / static_cast<float>(std::max(1, inner_points));
     cand.horiz_span_m = std::max(u_span, v_span);
     cand.aspect = cand.height_m / std::max(cand.horiz_span_m, 0.15f);
+    cand.plane_rms_m = 1.0f;
+    cand.plane_inlier_25mm = 0.0f;
+    if (cfg_.enable_planar_surface_veto &&
+        tail >= cfg_.human_min_lock_points &&
+        cand.horiz_span_m >= cfg_.planar_veto_min_horiz_m) {
+        float m00 = 0.0f, m01 = 0.0f, m02 = 0.0f;
+        float m11 = 0.0f, m12 = 0.0f, m22 = 0.0f;
+        for (int i = 0; i < tail; ++i) {
+            const Point3f& p = ws_.points[ws_.bfs_queue[i]];
+            const float dx = p.x - cand.center.x;
+            const float dy = p.y - cand.center.y;
+            const float dz = p.z - cand.center.z;
+            m00 += dx * dx;
+            m01 += dx * dy;
+            m02 += dx * dz;
+            m11 += dy * dy;
+            m12 += dy * dz;
+            m22 += dz * dz;
+        }
+        Vec3f n_min{};
+        const float l0 = min_eigen_sym3(m00 * inv_n, m01 * inv_n, m02 * inv_n,
+                                        m11 * inv_n, m12 * inv_n, m22 * inv_n, n_min);
+        cand.plane_rms_m = std::sqrt(l0);
+        if (cand.plane_rms_m <= cfg_.planar_veto_max_rms_m) {
+            int inliers = 0;
+            for (int i = 0; i < tail; ++i) {
+                const Point3f& p = ws_.points[ws_.bfs_queue[i]];
+                const float d = (p.x - cand.center.x) * n_min.x +
+                                (p.y - cand.center.y) * n_min.y +
+                                (p.z - cand.center.z) * n_min.z;
+                if (std::fabs(d) <= 0.025f) ++inliers;
+            }
+            cand.plane_inlier_25mm = static_cast<float>(inliers) * inv_n;
+        }
+    }
     cand.from_retain = retain_mode;
     cand.retain_track_slot = retain_slot;
 
@@ -384,6 +515,12 @@ bool HumanTracker::upright_geometry(const Candidate& cand) const {
         cand.max_vertical_gap_m > cfg_.human_max_vertical_gap_m ||
         cand.iqr_height_m < cfg_.human_min_iqr_ratio * cand.height_m ||
         cand.min_third_ratio < cfg_.human_min_third_ratio) {
+        return false;
+    }
+    if (cfg_.enable_planar_surface_veto &&
+        cand.horiz_span_m >= cfg_.planar_veto_min_horiz_m &&
+        cand.plane_rms_m <= cfg_.planar_veto_max_rms_m &&
+        cand.plane_inlier_25mm >= cfg_.planar_veto_min_inlier_25mm) {
         return false;
     }
     return true;
@@ -438,10 +575,30 @@ void HumanTracker::update_track_from_candidate(Track& tr, const Candidate& cand,
     const Vec3f position = {cand.cu, cand.cv, 0.0f};
     MotionWindow& motion = tr.motion;
     bool moving = false;
+    MotionWindow saved_vert{};
+    const bool has_saved_vert =
+        cfg_.enable_vertical_articulation_lock && !tr.locked_human && motion.vert_active;
+    if (has_saved_vert) {
+        saved_vert = motion;
+    }
     if (!upright || !continuous || motion.seconds + dt > cfg_.motion_window_sec ||
         step_m > cfg_.human_max_speed_mps * dt || std::fabs(cand.height_m - tr.height_m) > 0.26f) {
         motion = MotionWindow{position};
         tr.upright_frames = 0;
+        if (has_saved_vert && upright && continuous && saved_vert.vert_sec + dt <= 2.2f) {
+            motion.vert_active = true;
+            motion.vert_sec = saved_vert.vert_sec;
+            motion.vert_frames = saved_vert.vert_frames;
+            motion.vert_origin_u = saved_vert.vert_origin_u;
+            motion.vert_origin_v = saved_vert.vert_origin_v;
+            motion.vert_min_h95 = saved_vert.vert_min_h95;
+            motion.vert_max_h95 = saved_vert.vert_max_h95;
+            motion.vert_min_h = saved_vert.vert_min_h;
+            motion.vert_max_h = saved_vert.vert_max_h;
+            motion.vert_min_h05 = saved_vert.vert_min_h05;
+            motion.vert_max_h05 = saved_vert.vert_max_h05;
+            motion.vert_dual_depth = saved_vert.vert_dual_depth;
+        }
     } else if (tr.upright_frames > 0) {
         motion.seconds += dt;
         motion.path_m += step_m;
@@ -464,9 +621,67 @@ void HumanTracker::update_track_from_candidate(Track& tr, const Candidate& cand,
         moving = motion.moving_steps >= 2 && motion.depth_frames >= 2 &&
                  displacement >= min_displacement && displacement >= 0.60f * motion.path_m;
     }
+
+    bool vert_locked_now = false;
+    if (cfg_.enable_vertical_articulation_lock && !tr.locked_human) {
+        const bool dual_now = cand.motion_lower >= 2 && cand.motion_upper >= 2 &&
+                              cand.motion_points >= std::max(4, cand.point_count / 100);
+        if (!upright || !continuous || !motion.vert_active || motion.vert_sec + dt > 2.2f) {
+            if (upright) {
+                motion.vert_active = true;
+                motion.vert_sec = 0.0f;
+                motion.vert_frames = 1;
+                motion.vert_origin_u = cand.cu;
+                motion.vert_origin_v = cand.cv;
+                motion.vert_min_h95 = motion.vert_max_h95 = cand.h_p95;
+                motion.vert_min_h = motion.vert_max_h = cand.height_m;
+                motion.vert_min_h05 = motion.vert_max_h05 = cand.h_p05;
+                motion.vert_dual_depth = dual_now ? 1 : 0;
+            } else {
+                motion.reset_vertical();
+            }
+        } else {
+            motion.vert_sec += dt;
+            motion.vert_frames += 1;
+            if (cand.h_p95 < motion.vert_min_h95) motion.vert_min_h95 = cand.h_p95;
+            if (cand.h_p95 > motion.vert_max_h95) motion.vert_max_h95 = cand.h_p95;
+            if (cand.height_m < motion.vert_min_h) motion.vert_min_h = cand.height_m;
+            if (cand.height_m > motion.vert_max_h) motion.vert_max_h = cand.height_m;
+            if (cand.h_p05 < motion.vert_min_h05) motion.vert_min_h05 = cand.h_p05;
+            if (cand.h_p05 > motion.vert_max_h05) motion.vert_max_h05 = cand.h_p05;
+            if (dual_now) motion.vert_dual_depth += 1;
+
+            const float h95_exc = motion.vert_max_h95 - motion.vert_min_h95;
+            const float h_exc = motion.vert_max_h - motion.vert_min_h;
+            const float bot_drift = motion.vert_max_h05 - motion.vert_min_h05;
+            const float vdu = cand.cu - motion.vert_origin_u;
+            const float vdv = cand.cv - motion.vert_origin_v;
+            const float v_hdisp = std::sqrt(vdu * vdu + vdv * vdv);
+
+            if (motion.vert_dual_depth >= 2 && motion.vert_sec <= 2.2f && h95_exc >= 0.08f) {
+                tr.still_sec = std::min(tr.still_sec, cfg_.motion_window_sec * 0.5f);
+            }
+            if (motion.vert_frames >= cfg_.lock_min_frames &&
+                cand.point_count >= cfg_.human_min_lock_points &&
+                cand.horiz_span_m >= cfg_.human_min_horiz_m &&
+                motion.vert_dual_depth >= 4 &&
+                h95_exc >= 0.18f && h_exc >= 0.14f &&
+                bot_drift <= 0.18f && v_hdisp <= 0.35f) {
+                motion = MotionWindow{position};
+                tr.locked_human = true;
+                tr.still_sec = 0.0f;
+                tr.renewal_top_h = cand.h_p95;
+                tr.fall_state = FallState::kUpright;
+                tr.fall_reason = FallReason::kNone;
+                tr.low_posture_sec = 0.0f;
+                vert_locked_now = true;
+            }
+        }
+    }
+
     if (upright) {
         if (tr.upright_frames < cfg_.lock_min_frames) ++tr.upright_frames;
-        if (moving && tr.upright_frames >= cfg_.lock_min_frames &&
+        if (!vert_locked_now && moving && tr.upright_frames >= cfg_.lock_min_frames &&
             cand.horiz_span_m >= cfg_.human_min_horiz_m &&
             (tr.locked_human || cand.point_count >= cfg_.human_min_lock_points)) {
             motion = MotionWindow{position};
@@ -527,7 +742,22 @@ void HumanTracker::update_track_from_candidate(Track& tr, const Candidate& cand,
         }
     }
 
-    update_kinematics_and_fall(tr, elapsed, continuous ? dt : 0.0f);
+    if (vert_locked_now) {
+        // Never backfill pre-admission vertical descent as fall evidence
+        tr.hist_count = 0;
+        tr.hist_head = 0;
+        tr.peak_down_vel = 0.0f;
+        tr.peak_down_acc = 0.0f;
+        tr.peak_brake_acc = 0.0f;
+        tr.low_posture_sec = 0.0f;
+        tr.fall_reason = FallReason::kNone;
+        tr.fall_state = FallState::kUpright;
+        tr.baseline_top_h = tr.baseline_ready ? std::max(tr.baseline_top_h, cand.h_p95) : cand.h_p95;
+        tr.baseline_height = tr.baseline_ready ? std::max(tr.baseline_height, cand.height_m) : cand.height_m;
+        tr.baseline_ready = true;
+    } else {
+        update_kinematics_and_fall(tr, elapsed, continuous ? dt : 0.0f);
+    }
     // Sustained, measured vertical motion can renew an established lock during a bend or rise.
     if (tr.locked_human && continuous && std::fabs(tr.f_top_h - tr.renewal_top_h) >= 0.20f &&
         std::fabs(tr.h_p95 - tr.f_top_h) <= 0.10f && cand.horiz_span_m >= 0.28f) {
@@ -881,7 +1111,8 @@ void HumanTracker::step(float dt_sec, FrameResult& out) {
         tr.peak_brake_acc = 0.0f;
         tr.low_posture_sec = 0.0f;
         tr.fall_reason = FallReason::kNone;
-        tr.fall_state = tr.locked_human ? FallState::kUpright : FallState::kUnknown;
+        // Prolonged missing echo must report UNKNOWN, never fabricate UPRIGHT recovery
+        tr.fall_state = FallState::kUnknown;
         if (tr.miss_frames > cfg_.max_miss_frames) {
             tr.active = false;
         }

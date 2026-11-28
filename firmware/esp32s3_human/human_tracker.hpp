@@ -97,6 +97,13 @@ struct Config {
     float assoc_3d_m = 1.15f;
     int max_miss_frames = 8;
 
+    // Synced with Python instant_tracker.py (2026-11-28)
+    bool enable_vertical_articulation_lock = true;
+    bool enable_planar_surface_veto = true;
+    float planar_veto_min_horiz_m = 0.35f;
+    float planar_veto_max_rms_m = 0.024f;
+    float planar_veto_min_inlier_25mm = 0.76f;
+
     // Helper: construct gravity_up from sensor mount pitch/roll in degrees
     // (pitch > 0 means sensor nose tilted downward toward floor).
     static Vec3f gravity_up_from_pitch_roll(float pitch_deg, float roll_deg);
@@ -207,6 +214,8 @@ private:
         float min_third_ratio = 0.0f;
         float horiz_span_m = 0.0f;
         float aspect = 0.0f;
+        float plane_rms_m = 1.0f;
+        float plane_inlier_25mm = 0.0f;
         bool from_retain = false;
         int retain_track_slot = -1;
     };
@@ -225,6 +234,33 @@ private:
         float path_m = 0.0f;
         int moving_steps = 0;
         int depth_frames = 0;
+        bool vert_active = false;
+        float vert_sec = 0.0f;
+        int vert_frames = 0;
+        float vert_origin_u = 0.0f;
+        float vert_origin_v = 0.0f;
+        float vert_min_h95 = 0.0f;
+        float vert_max_h95 = 0.0f;
+        float vert_min_h = 0.0f;
+        float vert_max_h = 0.0f;
+        float vert_min_h05 = 0.0f;
+        float vert_max_h05 = 0.0f;
+        int vert_dual_depth = 0;
+
+        void reset_vertical() {
+            vert_active = false;
+            vert_sec = 0.0f;
+            vert_frames = 0;
+            vert_origin_u = 0.0f;
+            vert_origin_v = 0.0f;
+            vert_min_h95 = 0.0f;
+            vert_max_h95 = 0.0f;
+            vert_min_h = 0.0f;
+            vert_max_h = 0.0f;
+            vert_min_h05 = 0.0f;
+            vert_max_h05 = 0.0f;
+            vert_dual_depth = 0;
+        }
     };
 
     struct Track {
