@@ -1,5 +1,33 @@
 # 项目当前状态
 
+## 2026-11-28 静态环境 3D 体素建模 + 多人并发体素融合 + RK3588 `:8896` 3D 实景 WebUI 上线
+
+- 在原 `lidar-human-s3` 双模容器基础上完成五项交付闭环（纯 C++17 + Python 3.8.10 / NumPy 1.17.4，`confirmed_enabled=false`，`semantic_truth=UNKNOWN`；只读消费 `data/` 与 junction；仅升级重启 `lidar-human-s3`，`slam-localization`、`lidar-human-fall`、`lidar-bird` 与网络零干扰）：
+  1. **统一世界坐标配平与静态环境 3D 体素建模引擎**：
+     - 新增 [world_leveling.py](../firmware/esp32s3_human/rk3588_container/world_leveling.py)（纯 NumPy `GravityUpEstimator` + `SilentGroundRefiner` + ROS1 `sensor_msgs/Imu` 解析，无 `rospy` 依赖；标称 `26°` 起步，经 [foxglove_client.py](../firmware/esp32s3_human/rk3588_container/foxglove_client.py) 同步只读订阅 `/innolidar_points` 与可选 `/inno_imu`，自动收敛 `refined_plane` 使地板对齐 `z=0`）。
+     - 新增 [static_env_mapper.py](../firmware/esp32s3_human/rk3588_container/static_env_mapper.py)（默认体素 `0.06 m`，多帧时间占有率 `>=0.60` + 最小命中 `>=8` + C++ 动目标/前景/运动掩码与 3D 轨保护柱防鬼影，自动分层 `floor / wall / furniture`）；支持原子持久化保存与开机自动加载（RK3588 独立挂载卷 `/home/wel/.local/opt/lidar-rk3588/env_maps:/data/env_maps`，严禁写 `data/` 或 `captures/`）。
+     - 在 [human_s3_service.py](../firmware/esp32s3_human/rk3588_container/human_s3_service.py) 暴露 `GET /api/env_map`（含 `?since_version=N` 增量短包）、`POST /api/env_map/rebuild`、`POST /api/env_map/freeze`、`POST /api/env_map/save`，并保留双模（`foxglove` / `serial`）与离线回放（`session` / `demo` / `replay`）。
+  2. **C++17 多人并发跟踪、防粘连拆分、最优关联与实测人体体素**：
+     - 升级 [human_tracker.hpp](../firmware/esp32s3_human/human_tracker.hpp) / [human_tracker.cpp](../firmware/esp32s3_human/human_tracker.cpp)（`-O3 -std=c++17 -Wall -Wextra -Werror` 0 警告，核心循环零堆分配，`workspace_bytes` 保持 **`1,032,192 B`** 不变，`tracker_bytes = 8,256 B`）：并发轨上限扩至 **12 轨（≥ 6 人并发锁定）**，新增已锁多轨位置引导拆分 + 水平主轴峰谷防粘连拆分，与零堆小规模 Kuhn-Munkres（匈牙利）全局最优二分关联。
+     - 升级 [human_core_c_api.cpp](../firmware/esp32s3_human/rk3588_container/human_core_c_api.cpp) 与 [native_human_tracker.py](../firmware/esp32s3_human/rk3588_container/native_human_tracker.py) / [pointcloud_grid.py](../firmware/esp32s3_human/rk3588_container/pointcloud_grid.py)：导出每人当帧真实关联前景点的 **3D 人体体素**（默认 `0.05 m`，全身均匀采样上限 400 体素，缺测立即清零零残留）、`world_xyz_m / world_bbox_min / world_bbox_max / horiz_speed_mps` 及预留 `semantic_label / skeleton_3d` 字段；并实现 C++17 `human_grid_encode_xyz_ring` 逐位等价加速。
+     - 原 6 段真实单人会话（1,417 帧）**100% 0 回退**（`houdao` 147f/f73→f136、`qiandao` 142f/f156→f209、`huanmandiedao` 200f/f110→f197、`jixiedaiwanyao` 0 误报、`110029`、`221125` 全单 ID）；新增 6 项多人/抗鬼影/非人基准全过（2 人迎面交叉 0 ID 互换、2 人 `0.62 m` 近距触碰防粘连拆分、3 人同框 1 倒 2 直立、6 人并发锁定、建模期人走动 **0 鬼影体素**、4 项门板/悬空非人 0 误锁）。
+  3. **离线 Three.js `:8896` 3D 实景 WebUI 与 1920×1080 巡检**：
+     - 将仓库离线 `three.min.js`（r128）与 `OrbitControls.js` 打包入 [firmware/esp32s3_human/web/vendor/](../firmware/esp32s3_human/web/vendor/)，升级 [human_s3_live.html](../firmware/esp32s3_human/web/human_s3_live.html) 与 [human_s3_3d.js](../firmware/esp32s3_human/web/vendor/human_s3_3d.js)：`THREE.InstancedMesh` 半透明分层渲染房间体素并高亮融合实测人体 3D 体素、3D 包围盒、地面投影环、3D 尾迹、3D 悬浮标签、5 视角预设、环境显隐/透明度与一键重建/冻结/保存、右侧多人卡片、运动学曲线与事件日志。
+     - 1920×1080 无头 Chromium 巡检离线真实会话 `houdao`（直立与跌倒疑似）、离线 3 人同框演示与 RK3588 实时 `http://192.168.31.58:8896/`（`iso` / `overview`）全通过：WebGL 正常渲染、0 控制台错误、0 页面异常、0 溢出。
+  4. **3,200 帧长跑浸泡、全仓 `-B -W error` 回归与 RK3588 实流闭环**：
+     - 3,200 帧连续多人+环境建模浸泡与混沌测试（3.5 s 断流、重建环境、冻结保存/解冻、空场切换）严格有界零泄漏（`max_env=9,592`、`max_cand=9,128`）。
+     - 全仓 `-B -W error` + Python 3.8 AST（10/10 `.py`）+ JS 全部通过：`esp32s3_human` **21 OK**、`rk3588_container` **6 OK**、`web` **3 OK**、`human_fall_detection` **967 OK**（skip 1）、`human_capture` **69 OK**、`human_follow_calibration` **2 OK**、`pc_apps/lidar_studio` **24 OK** + `studio_lib.test.js` + `node --check human_s3_3d.js`。
+     - **RK3588 实机上线（[deploy_human_s3_3d.py](../firmware/esp32s3_human/rk3588_container/deploy_human_s3_3d.py)，已保留 `.bak_20261128_pre_env3d` 与 `lidar-human-s3:pre_env3d` 一键回滚）**：`lidar-human-s3` 状态 **`healthy`**（CPU `31.3%`、内存 `59.0 MiB / 512 MiB`），实流 **9.71 Hz / 0 覆盖丢帧 / 0 跳号 / 0 报错**，单帧端到端 **P95 = `24.743 ms`**（≤ 35 ms，末帧 `10.58 ms`），C++17 多人核心 **P95 = `2.862 ms`**（≤ 4 ms）；`/inno_imu` 接收 3,447+ 样本（`imu_static_gravity`），`refined_plane` 收敛（`offset=1.303 m`, `RMS=16.92 mm`, `below=0.2%`），静态房间收敛至 **11,898 体素**（`floor=3,156 / wall=5,538 / furniture=3,204`），已原子保存至 `/home/wel/.local/opt/lidar-rk3588/env_maps/static_env_map.npz`（`29,401 B`）并实测容器重启自动加载（`loaded_from_disk=true`）。
+- **剩余 `UNKNOWN` 边界**：因缺少独立逐帧多人/跌倒真值标注数据，且 RK3588 实流核验期间现场无真人走动，现场真实多人识别准确率、召回率、误报率、ID 切换率、跌倒真值效果及物理地面绝对真值仍为 **UNKNOWN**，保持 `confirmed_enabled=false`。机器产物、多视角 1920×1080 截屏与 SHA256 清单归档于 [docs/evidence/2026-11-28_env_model_multiperson_3d/](evidence/2026-11-28_env_model_multiperson_3d/)。
+
+## 2026-11-28 RK3588 `lidar-human-s3` 双模容器迁移（`:8896` 实时 WebUI 上线）
+
+- 按用户指令将原宿主机 `esp32s3-human-web.service` 迁移至 RK3588 容器栈 `/home/wel/.local/opt/lidar-rk3588/repo/deploy/rk3588_containers/`，新增双模容器 `lidar-human-s3`（`cpuset: 6,7`、`mem_limit: 512m`、`network_mode: host`、`restart: unless-stopped`），停用并禁用宿主机 `esp32s3-human-web.service`（保留 unit 与文件可无损回滚），`lidar-human-fall`、`lidar-bird` 与 `slam-localization` 零中断：
+  - 源码归档于 [firmware/esp32s3_human/rk3588_container/](../firmware/esp32s3_human/rk3588_container/)（`human_core_c_api.cpp`、`native_human_tracker.py`、`pointcloud_grid.py`、`foxglove_client.py`、`human_s3_service.py`、`Dockerfile`、`test_human_s3_service.py`），并将 [human_s3_live.html](../firmware/esp32s3_human/web/human_s3_live.html) 补齐 `3588 C++17` 内存与传输来源诚实展示。
+  - **默认 `HUMAN_S3_INPUT_MODE=foxglove`**：以 `-O3 -std=c++17 -shared -fPIC -Wall -Wextra -Werror` 将 `firmware/esp32s3_human/human_tracker.cpp` 编译为 ARM64 `libhuman_tracker.so`，只读订阅 `ws://127.0.0.1:8765` `/innolidar_points` 并在 `http://192.168.31.58:8896/` 实时提供 WebUI 与 `/healthz`；`cap_20261028_houdao` 实测回放与主机版逐帧一致（`locked=147`, `ids=[1]`, `first_susp=73`, `rec=136`）。
+  - **可选 `HUMAN_S3_INPUT_MODE=serial`**：已映射 `/dev/ttyACM4`、`/dev/serial/by-id` 与 `/config/s3_runtime`（含 `calibration_sdk_geometry.bin` 与 `pyserial`），改 `.env` 一行即可切回物理 ESP32-S3 串口桥接模式。
+  - **验证**：本地 `-B -W error` 单测（`rk3588_container` 4/4 OK + `web` 3/3 OK）与 Python 3.8 AST 检查全过；RK3588 离线复用 `slam-localization:noetic` 一次构建通过（`HUMAN_S3_IMAGE_VERIFY_OK 1032192 5584`），线上 `/healthz` 实测 `input_status=streaming`、`state=active`、**9.68 Hz**、82/82 帧 0 覆盖 0 跳号 0 报错、`last_decode_ms=20.0 ms`、`last_tracker_ms=0.87 ms`、`last_total_ms=20.87 ms`、`confirmed_enabled=false`、`semantic_truth=UNKNOWN`。
+
 ## 2026-11-28 工程交付级加固、热路径优化、板端平滑升级与 ESP32-S3 真机闭环
 
 - 严格按 `docs/PROJECT_WORKFLOW.md` 与 `docs/DEVELOPMENT_DEBUGGING.md` 完成五项交付闭环（Python 3.8.10 + stdlib + NumPy 1.17.4 兼容，`confirmed_enabled=false`；只读消费 `data/` 与 junction；板端仅切换 `lidar-human-fall` 容器与 ESP32-S3 `/dev/ttyACM4`，未触碰 `slam-localization` 驱动/Foxglove `:8765`/采集 `:8766`/共享 `current`/`lidar-bird`/网络/`ML/`）：
