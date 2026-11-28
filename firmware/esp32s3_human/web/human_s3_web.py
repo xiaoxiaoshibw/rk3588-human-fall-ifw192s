@@ -22,6 +22,13 @@ if VENDOR_DIR.is_dir() and str(VENDOR_DIR) not in sys.path:
     sys.path.insert(0, str(VENDOR_DIR))
 
 HTML_PATH = Path(__file__).with_name("human_s3_live.html")
+VENDOR_ASSETS_DIR = Path(__file__).with_name("vendor")
+_STATIC_MIME = {
+    ".js": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+}
 
 HEADER = struct.Struct("<4sIII")
 RUN = struct.Struct("<4sI")
@@ -257,13 +264,17 @@ class HumanLiveHub:
                     active_ids.add(tid)
                     self._last_seen[tid] = now
                     xyz = tr.get("xyz_m")
+                    wxyz = tr.get("world_xyz_m")
                     if isinstance(xyz, list) and len(xyz) == 3:
                         trail = self._trails.setdefault(tid, deque(maxlen=MAX_TRAIL_POINTS))
-                        trail.append({
+                        entry = {
                             "seq": payload.get("seq"),
                             "xyz_m": xyz,
                             "fall_state": tr.get("fall_state", "UNKNOWN"),
-                        })
+                        }
+                        if isinstance(wxyz, list) and len(wxyz) == 3:
+                            entry["world_xyz_m"] = wxyz
+                        trail.append(entry)
                     kin = self._kinematics.setdefault(tid, deque(maxlen=MAX_KIN_SAMPLES))
                     kin.append({
                         "t_ms": now_wall,
@@ -360,6 +371,18 @@ def make_handler(hub):
             if path in ("/", "/index.html"):
                 body = HTML_PATH.read_bytes()
                 self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", body)
+                return
+            if path.startswith("/vendor/"):
+                rel = path[len("/vendor/"):]
+                if not rel or "/" in rel or "\\" in rel or rel in (".", ".."):
+                    self._send_bytes(HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"Not Found\n")
+                    return
+                asset = VENDOR_ASSETS_DIR / rel
+                if asset.is_file():
+                    mime = _STATIC_MIME.get(asset.suffix.lower(), "application/octet-stream")
+                    self._send_bytes(HTTPStatus.OK, mime, asset.read_bytes())
+                    return
+                self._send_bytes(HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"Not Found\n")
                 return
             if path == "/api/snapshot":
                 body = (json.dumps(hub.snapshot(), ensure_ascii=False) + "\n").encode("utf-8")
