@@ -887,3 +887,77 @@ kbd {
   .inspector-column.collapsed { display: none; }
   .tl-band-legend { display: none; }
 }
+
+/* 现场交付自检与诊断弹窗 */
+.diag-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(4, 8, 14, 0.72);
+  backdrop-filter: blur(6px);
+  padding: 20px;
+}
+.diag-card {
+  width: min(820px, 94vw);
+  max-height: 84vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.diag-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--glass-border);
+  gap: 10px;
+}
+.diag-actions {
+  display: flex;
+  gap: 8px;
+}
+.diag-actions .btn-compact.primary {
+  background: var(--accent-soft);
+  border-color: var(--glass-border-strong);
+  color: var(--accent);
+}
+.diag-body {
+  padding: 12px 16px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow: auto;
+}
+.diag-check-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 6px;
+}
+.diag-check-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  background: rgba(8, 14, 24, 0.75);
+  border: 1px solid var(--glass-border);
+  font-size: 12px;
+}
+.diag-check-item.ok { border-left: 3px solid var(--accent); }
+.diag-check-item.warn { border-left: 3px solid var(--warn); }
+.diag-json {
+  margin: 0;
+  padding: 10px;
+  max-height: 300px;
+  overflow: auto;
+  font-size: 11px;
+  line-height: 1.45;
+  background: rgba(5, 9, 15, 0.9);
+  border: 1px solid var(--glass-border);
+  border-radius: 8px;
+  color: #cfe4ff;
+}

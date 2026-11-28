@@ -12,7 +12,7 @@ import {
   updateHealthBar,
   updatePhysicalAndTracksPanels,
 } from "./panels.js";
-import { decodeFramePacket } from "./studio_lib.js";
+import { decodeFramePacket, summarizeDiagnosticsForDisplay } from "./studio_lib.js";
 import { View2D } from "./view2d.js";
 import { View3D } from "./view3d.js";
 
@@ -103,6 +103,15 @@ class LidarStudioApp {
 
     $("toggleInspectorBtn").addEventListener("click", () => {
       $("inspectorCol").classList.toggle("collapsed");
+    });
+
+    // 诊断自检与导出
+    $("btnDiagnostics")?.addEventListener("click", () => this.openDiagnosticsModal());
+    $("btnRefreshDiag")?.addEventListener("click", () => this.loadDiagnosticsSummary(true));
+    $("btnExportDiag")?.addEventListener("click", () => this.exportDiagnosticsJson());
+    $("btnCloseDiag")?.addEventListener("click", () => $("diagModal")?.classList.add("hidden"));
+    $("diagModal")?.addEventListener("click", (ev) => {
+      if (ev.target === $("diagModal")) $("diagModal").classList.add("hidden");
     });
 
     // 3D 视角预设
@@ -236,6 +245,59 @@ class LidarStudioApp {
 
   hideOverlay() {
     $("stageOverlay").classList.add("hidden");
+  }
+
+  async openDiagnosticsModal() {
+    const modal = $("diagModal");
+    if (!modal) return;
+    modal.classList.remove("hidden");
+    await this.loadDiagnosticsSummary(this.mode === "live");
+  }
+
+  async loadDiagnosticsSummary(probeBoard = false) {
+    try {
+      const params = new URLSearchParams();
+      if (this.currentSid) params.set("sid", this.currentSid);
+      const rm = $("replayModeSelect")?.value || "board_causal";
+      params.set("replay_mode", rm);
+      if (probeBoard) params.set("probe_board", "1");
+      const resp = await fetch(`/api/diagnostics/summary?${params.toString()}`);
+      const data = await resp.json();
+      this.lastDiagnostics = data;
+      const view = summarizeDiagnosticsForDisplay(data);
+      const pill = $("diagStatusPill");
+      if (pill) {
+        pill.textContent = view.status;
+        pill.className = `state-pill ${view.status === "OK" ? "ok" : "warn"}`;
+      }
+      if ($("diagHeadline")) $("diagHeadline").textContent = view.headline;
+      if ($("diagCheckList")) {
+        $("diagCheckList").innerHTML = view.items
+          .map(
+            (it) =>
+              `<div class="diag-check-item ${it.ok ? "ok" : "warn"}"><span>${it.label}</span><strong class="mono">${it.value}</strong></div>`
+          )
+          .join("");
+      }
+      if ($("diagJsonPre")) {
+        $("diagJsonPre").textContent = JSON.stringify(data, null, 2);
+      }
+    } catch (err) {
+      if ($("diagHeadline")) $("diagHeadline").textContent = `自检获取失败: ${err.message}`;
+    }
+  }
+
+  exportDiagnosticsJson() {
+    if (!this.lastDiagnostics) return;
+    const blob = new Blob([JSON.stringify(this.lastDiagnostics, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `lidar_studio_diagnostics_${Date.now()}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   async refreshSessions() {

@@ -39,6 +39,7 @@
         </select>
 
         <button id="reloadBtn" class="btn-icon" title="刷新会话 / 重探板端">↻</button>
+        <button id="btnDiagnostics" class="btn-compact" title="查看交付自检摘要与导出诊断 JSON">诊断自检</button>
       </div>
 
       <!-- 健康条 -->
@@ -376,6 +377,28 @@
         <div id="tlHoverTip" class="tl-hover-tip hidden mono"></div>
       </div>
     </footer>
+  </div>
+
+  <!-- 现场交付自检与诊断导出弹窗 -->
+  <div id="diagModal" class="diag-modal hidden" role="dialog" aria-modal="true" aria-labelledby="diagModalTitle">
+    <div class="diag-card glass">
+      <div class="diag-head">
+        <div class="panel-title">
+          <span id="diagModalTitle">现场交付自检与健康诊断</span>
+          <span id="diagStatusPill" class="state-pill ok">检测中…</span>
+        </div>
+        <div class="diag-actions">
+          <button id="btnRefreshDiag" class="btn-compact">刷新自检</button>
+          <button id="btnExportDiag" class="btn-compact primary">导出诊断 JSON</button>
+          <button id="btnCloseDiag" class="btn-compact">关闭</button>
+        </div>
+      </div>
+      <div class="diag-body">
+        <div id="diagHeadline" class="sub-banner">正在读取工作台与板端健康摘要…</div>
+        <div id="diagCheckList" class="diag-check-grid"></div>
+        <pre id="diagJsonPre" class="diag-json mono">{}</pre>
+      </div>
+    </div>
   </div>
 
   <!-- 非构建原生 Three.js r128 与控制器 -->

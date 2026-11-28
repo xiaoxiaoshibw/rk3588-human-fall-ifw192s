@@ -328,6 +328,19 @@ class TestServerAndLive(unittest.TestCase):
                         # 检查路径穿越拒绝
                         async with client.get(f"{base}/api/camera/..%2Fetc/0") as bad_cam:
                             self.assertIn(bad_cam.status, (400, 404))
+
+                        # 检查现场交付诊断摘要端点
+                        async with client.get(
+                            f"{base}/api/diagnostics/summary?sid=cap_20261028_houdao&replay_mode=offline_research"
+                        ) as diag_resp:
+                            self.assertEqual(diag_resp.status, 200)
+                            diag = await diag_resp.json()
+                            self.assertEqual(diag["kind"], "lidar_studio_diagnostics_summary")
+                            self.assertEqual(diag["self_check"]["status"], "OK")
+                            self.assertFalse(diag["semantic_honesty"]["confirmed_enabled"])
+                            self.assertEqual(diag["semantic_honesty"]["human_ground_truth"], "UNKNOWN")
+                            self.assertEqual(diag["replay"]["active_session"]["sid"], "cap_20261028_houdao")
+                            self.assertGreater(diag["replay"]["active_session"]["suspected_frames"], 0)
                 finally:
                     await runner.cleanup()
 

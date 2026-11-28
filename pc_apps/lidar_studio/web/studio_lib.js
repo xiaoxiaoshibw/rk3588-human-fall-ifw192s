@@ -491,6 +491,7 @@ export const REASON_CODE_MAP = {
   kinematic_upright: "运动学直立跟踪中",
   kinematic_descending: "运动学高度下降中",
   kinematic_suspected: "运动学疑似倒地（非真值）",
+  planar_sheet_veto: "平板/门帘几何硬否决",
 
   // 实时同源配对状态与未配对原因
   awaiting_board_state: "等待同源板端识别结果",
@@ -545,4 +546,43 @@ export function translatePairingStatus(pairing) {
   if (st === "expired") return { label: "结果已过期", tone: "danger" };
   if (st === "invalid_source") return { label: "源帧失效", tone: "danger" };
   return { label: `未配对(${translateReasonCode(pairing.reason || st)})`, tone: "danger" };
+}
+
+export function summarizeDiagnosticsForDisplay(diag) {
+  if (!diag || typeof diag !== "object") {
+    return { status: "WARN", headline: "暂无诊断摘要", items: [] };
+  }
+  const sc = diag.self_check || {};
+  const status = sc.status === "OK" ? "OK" : "WARN";
+  const sess = diag.replay?.active_session || null;
+  const live = diag.live?.source || {};
+  const items = [
+    {
+      label: "语义诚实契约",
+      value: diag.semantic_honesty?.confirmed_enabled === false ? "confirmed=false · 真值 UNKNOWN" : "异常",
+      ok: diag.semantic_honesty?.confirmed_enabled === false,
+    },
+    {
+      label: "当前回放会话",
+      value: sess
+        ? `${sess.sid} (${sess.replay_mode}) · 锁${sess.locked_frames}/${sess.frames}帧 · 疑似${sess.suspected_frames}帧 · 切ID ${sess.id_switches}`
+        : "未加载回放会话",
+      ok: true,
+    },
+    {
+      label: "实时源状态",
+      value: live.running
+        ? `${live.stream_mode || "json_only"} · ${live.status || "running"} · 匹配 ${live.pairing?.matched_count ?? 0}`
+        : `未运行 (${live.stream_mode || "json_only"})`,
+      ok: Number(live.pairing?.sha_mismatch_count || 0) === 0,
+    },
+  ];
+  for (const ch of sc.checks || []) {
+    items.push({ label: ch.id, value: ch.detail || "", ok: Boolean(ch.ok) });
+  }
+  return {
+    status,
+    headline: status === "OK" ? "现场自检通过（无真值声明有效）" : "自检存在告警项，请核查详情",
+    items,
+  };
 }

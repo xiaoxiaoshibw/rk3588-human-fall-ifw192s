@@ -23,6 +23,7 @@ import {
   translatePairingStatus,
   translatePosture,
   translateReasonCode,
+  summarizeDiagnosticsForDisplay,
 } from "./studio_lib.js";
 
 function makePacket({
@@ -190,6 +191,16 @@ function makePacket({
   assert.equal(translatePairingStatus({ status: "expired" }).tone, "danger");
   assert.ok(translatePairingStatus({ status: "unpaired", reason: "wire_sha256_mismatch" }).label.includes("SHA"));
   assert.equal(translateReasonCode("last_suspected_missing_echo"), "上次疑似 · 当前缺测");
+  assert.equal(translateReasonCode("planar_sheet_veto"), "平板/门帘几何硬否决");
+
+  const diagView = summarizeDiagnosticsForDisplay({
+    self_check: { status: "OK", checks: [{ id: "cache_bounded", ok: true, detail: "loaded_sessions=1" }] },
+    semantic_honesty: { confirmed_enabled: false, human_ground_truth: "UNKNOWN" },
+    replay: { active_session: { sid: "cap_test", replay_mode: "board_causal", frames: 100, locked_frames: 80, suspected_frames: 0, id_switches: 0 } },
+    live: { source: { running: false, stream_mode: "json_only", pairing: { sha_mismatch_count: 0 } } },
+  });
+  assert.equal(diagView.status, "OK");
+  assert.ok(diagView.items.length >= 4);
 }
 
 console.log("studio_lib.test.js: all assertions passed");
