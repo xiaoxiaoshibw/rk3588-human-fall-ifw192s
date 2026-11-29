@@ -62,12 +62,14 @@ def deploy_and_verify():
     before_ps = snapshot_containers()
     print("BEFORE containers:", json.dumps(before_ps, ensure_ascii=False), flush=True)
 
-    # 1. Create remote dirs & backup compose, .env, and previous image tag for 1-click rollback
+    # 1. Create remote dirs & backup compose, .env, and previous image tag (never overwrite existing backup tag!)
     ssh(
         "mkdir -p {repo}/firmware/esp32s3_human/web/vendor {stack}/human_s3 {env_maps} && "
         "cp -n {stack}/docker-compose.yml {stack}/docker-compose.yml.bak_20261128_pre_env3d || true; "
         "cp -n {stack}/.env {stack}/.env.bak_20261128_pre_env3d || true; "
-        "docker tag lidar-human-s3:latest lidar-human-s3:pre_env3d 2>/dev/null || true".format(
+        "if ! docker image inspect lidar-human-s3:pre_env3d >/dev/null 2>&1; then "
+        "  docker tag lidar-human-s3:latest lidar-human-s3:pre_env3d 2>/dev/null || true; "
+        "fi".format(
             repo=REMOTE_REPO, stack=REMOTE_STACK, env_maps=REMOTE_ENV_MAPS
         )
     )
@@ -80,6 +82,8 @@ def deploy_and_verify():
         (S3_DIR / "web" / "human_s3_live.html", REMOTE_REPO + "/firmware/esp32s3_human/web/human_s3_live.html"),
         (S3_DIR / "web" / "vendor" / "three.min.js", REMOTE_REPO + "/firmware/esp32s3_human/web/vendor/three.min.js"),
         (S3_DIR / "web" / "vendor" / "OrbitControls.js", REMOTE_REPO + "/firmware/esp32s3_human/web/vendor/OrbitControls.js"),
+        (S3_DIR / "web" / "vendor" / "human_s3_ui.css", REMOTE_REPO + "/firmware/esp32s3_human/web/vendor/human_s3_ui.css"),
+        (S3_DIR / "web" / "vendor" / "human_s3_lib.js", REMOTE_REPO + "/firmware/esp32s3_human/web/vendor/human_s3_lib.js"),
         (S3_DIR / "web" / "vendor" / "human_s3_3d.js", REMOTE_REPO + "/firmware/esp32s3_human/web/vendor/human_s3_3d.js"),
         (HERE / "Dockerfile", REMOTE_STACK + "/human_s3/Dockerfile"),
         (HERE / "human_core_c_api.cpp", REMOTE_STACK + "/human_s3/human_core_c_api.cpp"),
@@ -87,6 +91,10 @@ def deploy_and_verify():
         (HERE / "pointcloud_grid.py", REMOTE_STACK + "/human_s3/pointcloud_grid.py"),
         (HERE / "world_leveling.py", REMOTE_STACK + "/human_s3/world_leveling.py"),
         (HERE / "static_env_mapper.py", REMOTE_STACK + "/human_s3/static_env_mapper.py"),
+        (HERE / "preview_2d.py", REMOTE_STACK + "/human_s3/preview_2d.py"),
+        (HERE / "hr09_shadow_adapter.py", REMOTE_STACK + "/human_s3/hr09_shadow_adapter.py"),
+        (HERE / "hr10_shadow_adapter.py", REMOTE_STACK + "/human_s3/hr10_shadow_adapter.py"),
+        (HERE / "session_catalog.py", REMOTE_STACK + "/human_s3/session_catalog.py"),
         (HERE / "native_human_tracker.py", REMOTE_STACK + "/human_s3/native_human_tracker.py"),
         (HERE / "human_s3_service.py", REMOTE_STACK + "/human_s3/human_s3_service.py"),
     ]

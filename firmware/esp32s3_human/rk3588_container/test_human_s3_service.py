@@ -26,14 +26,20 @@ for p in (str(HERE), str(S3_DIR / "web")):
 
 from human_s3_service import (  # noqa: E402
     HumanS3ServiceHub,
+    ShowcaseController,
     build_parser,
+    generate_synthetic_crowd6_cells,
     generate_synthetic_room_cells,
     make_service_handler,
     process_cloud_payload,
     step_perception_frame,
 )
+from hr09_shadow_adapter import HR09ShadowSidecar  # noqa: E402
+from hr10_shadow_adapter import HR10ShadowSidecar, find_default_hr10_models_dir  # noqa: E402
 from native_human_tracker import NativeHumanTracker  # noqa: E402
 from pointcloud_grid import HUMAN_CELL_DTYPE, IFW192SHumanGrid  # noqa: E402
+from preview_2d import RangePreview2DEncoder  # noqa: E402
+from session_catalog import SessionCameraCache, discover_sessions  # noqa: E402
 from static_env_mapper import (  # noqa: E402
     CLASS_FLOOR,
     CLASS_FURNITURE,
@@ -173,15 +179,22 @@ class TestRK3588HumanS3Container(unittest.TestCase):
         rings = (cells // 256).astype(np.uint16)
         raw = _pack_pointcloud2(101, 1700000000, 100000000, x, y, z, rings)
 
-        # Verify bit-exact parity between Python and C++17 native grid encoder
-        py_cells, py_stats = self.grid.encode_xyz_ring(x, y, z, rings)
+        # Verify bit-exact parity between Python and C++17 native grid encoder (including .5 mm tie rounding)
+        rng_tie = np.full(len(cells), 3.0005, dtype=np.float32)
+        xt = (rng_tie * np.cos(el_rad[cells]) * np.cos(az_rad[cells])).astype(np.float32)
+        yt = (rng_tie * np.cos(el_rad[cells]) * np.sin(az_rad[cells])).astype(np.float32)
+        zt = (rng_tie * np.sin(el_rad[cells])).astype(np.float32)
+        py_cells, py_stats = self.grid.encode_xyz_ring(xt, yt, zt, rings)
         native_grid = IFW192SHumanGrid.from_csv(AZ_CSV, EL_CSV)
         native_grid.attach_native_lib(self.lib_path)
         try:
-            cpp_cells, cpp_stats = native_grid.encode_xyz_ring(x, y, z, rings)
+            cpp_cells, cpp_stats = native_grid.encode_xyz_ring(xt, yt, zt, rings)
             self.assertEqual(cpp_stats, py_stats)
             self.assertEqual(len(cpp_cells), len(py_cells))
-            np.testing.assert_array_equal(np.sort(cpp_cells["cell"]), np.sort(py_cells["cell"]))
+            py_ord = np.argsort(py_cells["cell"])
+            cpp_ord = np.argsort(cpp_cells["cell"])
+            np.testing.assert_array_equal(cpp_cells["cell"][cpp_ord], py_cells["cell"][py_ord])
+            np.testing.assert_array_equal(cpp_cells["range_mm"][cpp_ord], py_cells["range_mm"][py_ord])
         finally:
             native_grid.close()
 
@@ -396,7 +409,7 @@ class TestRK3588HumanS3Container(unittest.TestCase):
                 self.assertGreater(rb["map_version"], ver)
 
                 # Offline Three.js & OrbitControls & 3D frontend served locally (zero CDN)
-                for asset in ("three.min.js", "OrbitControls.js", "human_s3_3d.js"):
+                for asset in ("three.min.js", "OrbitControls.js", "human_s3_ui.css", "human_s3_lib.js", "human_s3_3d.js"):
                     with urlopen("http://127.0.0.1:{}/vendor/{}".format(port, asset), timeout=2) as resp:
                         self.assertEqual(resp.status, 200)
                         self.assertGreater(len(resp.read()), 1000)
@@ -419,6 +432,417 @@ class TestRK3588HumanS3Container(unittest.TestCase):
         args_ser = build_parser().parse_args(["--input-mode", "serial", "--port", "/dev/ttyACM4"])
         self.assertEqual(args_ser.input_mode, "serial")
         self.assertEqual(str(args_ser.port), str(Path("/dev/ttyACM4")))
+
+    def test_online_rebuild_waits_for_refined_plane_without_offset0_pollution(self):
+        """After >20 frames, POST /api/env_map/rebuild must wait for post-reset refined_plane, not tracker.frame_index."""
+        refiner = SilentGroundRefiner(mount_pitch_deg=26.0, mount_roll_deg=0.0)
+        mapper = StaticEnvVoxelMapper(voxel_size_m=0.06)
+        hub = HumanS3ServiceHub(
+            "rebuild_test",
+            input_mode="demo",
+            endpoint="demo",
+            ground_refiner=refiner,
+            env_mapper=mapper,
+        )
+        with NativeHumanTracker(self.lib_path, mount_pitch_deg=26.0) as tr:
+            for fidx in range(45):
+                cells = generate_synthetic_room_cells(fidx, pitch_deg=26.0, sensor_height_m=1.35)
+                step_perception_frame(cells, tr, seq=fidx, dt_sec=0.100, ground_refiner=refiner, env_mapper=mapper)
+            self.assertEqual(refiner.stage, STAGE_REFINED_PLANE)
+            self.assertGreater(mapper.status_summary()["counts"]["total"], 200)
+
+            # Trigger online rebuild while tracker.frame_index == 45 (>= env_wait_frames=20)
+            hub.request_env_rebuild()
+            self.assertTrue(hub.consume_env_rebuild())
+            refiner.reset()
+            n = refiner.normal
+            tr.set_world_plane(float(n[0]), float(n[1]), float(n[2]), refiner.effective_offset_m)
+            self.assertEqual(refiner.frames_seen, 0)
+            self.assertIsNone(refiner.offset_m)
+
+            # Next 4 frames are still pre-convergence (gravity_only, offset=0.0):
+            # env_mapper MUST NOT ingest shifted offset=0 voxels!
+            for fidx in range(45, 49):
+                cells = generate_synthetic_room_cells(fidx, pitch_deg=26.0, sensor_height_m=1.35)
+                step_perception_frame(cells, tr, seq=fidx, dt_sec=0.100, ground_refiner=refiner, env_mapper=mapper)
+            st_pre = mapper.status_summary()
+            self.assertEqual(st_pre["frames_ingested"], 0)
+            self.assertEqual(st_pre["counts"]["total"], 0)
+            self.assertEqual(st_pre["promoted_total"], 0)
+
+            # Continue until refined_plane re-converges and map rebuilds cleanly
+            for fidx in range(49, 95):
+                cells = generate_synthetic_room_cells(fidx, pitch_deg=26.0, sensor_height_m=1.35)
+                step_perception_frame(cells, tr, seq=fidx, dt_sec=0.100, ground_refiner=refiner, env_mapper=mapper)
+            self.assertEqual(refiner.stage, STAGE_REFINED_PLANE)
+            self.assertAlmostEqual(refiner.offset_m, 1.35, delta=0.04)
+            st_post = mapper.status_summary()
+            c = st_post["counts"]
+            self.assertGreater(c["total"], 200)
+            self.assertEqual(c["floor"] + c["wall"] + c["furniture"], c["total"])
+
+    def test_status_summary_counts_invariant_and_duplicate_frame_dedup(self):
+        """Duplicate keys in one frame must not double-count hits, and floor+wall+furniture must always equal total."""
+        mapper = StaticEnvVoxelMapper(voxel_size_m=0.06, min_hits=2, min_occupancy=0.60)
+        floor_v = np.array([[20 + x, y, 0] for x in range(8) for y in range(-4, 4)], dtype="<i2")
+        # Duplicate the entire array in frame 1 -> must NOT promote on frame 1!
+        dup_frame = np.vstack([floor_v, floor_v])
+        res1 = mapper.ingest_voxels(dup_frame)
+        self.assertEqual(res1["promoted_now"], 0)
+        st1 = mapper.status_summary()
+        self.assertEqual(st1["counts"]["total"], 0)
+        self.assertEqual(
+            st1["counts"]["floor"] + st1["counts"]["wall"] + st1["counts"]["furniture"],
+            st1["counts"]["total"],
+        )
+
+        # Frame 2 promotes all 64 floor voxels (>= 50 -> map_version bumps to 1)
+        res2 = mapper.ingest_voxels(floor_v)
+        self.assertEqual(res2["promoted_now"], len(floor_v))
+        st2 = mapper.status_summary()
+        self.assertEqual(st2["counts"]["total"], len(floor_v))
+        self.assertEqual(
+            st2["counts"]["floor"] + st2["counts"]["wall"] + st2["counts"]["furniture"],
+            st2["counts"]["total"],
+        )
+
+        # Add 10 new wall voxels while map_version == 1 -> early-bootstrap bumps v1->v2 immediately
+        wall_v = np.array([[50, 0, z] for z in range(1, 11)], dtype="<i2")
+        mapper.ingest_voxels(wall_v)
+        mapper.ingest_voxels(wall_v)
+        st3 = mapper.status_summary()
+        c3 = st3["counts"]
+        self.assertEqual(st3["map_version"], 2)
+        self.assertEqual(c3["total"], len(floor_v) + len(wall_v))
+        self.assertEqual(c3["floor"] + c3["wall"] + c3["furniture"], c3["total"])
+        self.assertEqual(st3["promoted_total"], len(floor_v) + len(wall_v))
+        self.assertEqual(st3["pending_promoted"], 0)
+
+        # Add 10 more wall voxels while map_version == 2 (below version-bump threshold):
+        # counts MUST stay consistent with published v2 while promoted_total & pending_promoted track unpublished growth
+        wall_v2 = np.array([[52, 0, z] for z in range(1, 11)], dtype="<i2")
+        mapper.ingest_voxels(wall_v2)
+        mapper.ingest_voxels(wall_v2)
+        st4 = mapper.status_summary()
+        c4 = st4["counts"]
+        self.assertEqual(st4["map_version"], 2)
+        self.assertEqual(c4["total"], len(floor_v) + len(wall_v))
+        self.assertEqual(c4["floor"] + c4["wall"] + c4["furniture"], c4["total"])
+        self.assertEqual(st4["promoted_total"], len(floor_v) + len(wall_v) + len(wall_v2))
+        self.assertEqual(st4["pending_promoted"], len(wall_v2))
+
+    def test_deploy_script_guards_rollback_tag_idempotently(self):
+        src = (HERE / "deploy_human_s3_3d.py").read_text(encoding="utf-8")
+        self.assertIn("docker image inspect lidar-human-s3:pre_env3d", src)
+        self.assertIn("cp -n {stack}/docker-compose.yml", src)
+        self.assertIn("cp -n {stack}/.env", src)
+
+    def test_preview_2d_encoder_png_validity_and_empty_frame(self):
+        enc = RangePreview2DEncoder(downsample=2)
+        empty = np.empty(0, dtype=HUMAN_CELL_DTYPE)
+        p_empty = enc.encode_cells(empty)
+        self.assertEqual(p_empty["w"], 128)
+        self.assertEqual(p_empty["h"], 96)
+        raw_empty = base64.b64decode(p_empty["png_b64"])
+        self.assertTrue(raw_empty.startswith(b"\x89PNG\r\n\x1a\n"))
+
+        cells = generate_synthetic_room_cells(40, pitch_deg=26.0, sensor_height_m=1.35)
+        p_room = enc.encode_cells(cells)
+        raw_room = base64.b64decode(p_room["png_b64"])
+        self.assertTrue(raw_room.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertEqual(p_room["bytes"], len(raw_room))
+        self.assertGreater(p_room["bytes"], 600)
+        self.assertLess(p_room["bytes"], 20000)
+
+    def test_crowd6_synthetic_scene_locks_six_humans_and_detects_fall(self):
+        refiner = SilentGroundRefiner(mount_pitch_deg=26.0, mount_roll_deg=0.0)
+        mapper = StaticEnvVoxelMapper(voxel_size_m=0.06)
+        enc = RangePreview2DEncoder(downsample=2)
+        with NativeHumanTracker(self.lib_path, mount_pitch_deg=26.0, human_voxel_size_m=0.045) as tr:
+            max_locked = 0
+            saw_suspected = False
+            for fidx in range(95):
+                cells = generate_synthetic_crowd6_cells(fidx, pitch_deg=26.0, sensor_height_m=1.35)
+                fr = step_perception_frame(
+                    cells,
+                    tr,
+                    seq=fidx,
+                    dt_sec=0.100,
+                    ground_refiner=refiner,
+                    env_mapper=mapper,
+                    preview_encoder=enc if fidx == 70 else None,
+                )
+                max_locked = max(max_locked, fr["locked"])
+                if fr["fall_suspected"] >= 1:
+                    saw_suspected = True
+                if fidx == 70:
+                    self.assertIn("preview_2d", fr)
+            self.assertEqual(refiner.stage, STAGE_REFINED_PLANE)
+            self.assertGreaterEqual(max_locked, 6)
+            self.assertTrue(saw_suspected, "Expected at least 1 FALL_SUSPECTED in 6-person crowd showcase")
+            self.assertGreater(mapper.status_summary()["counts"]["total"], 300)
+
+    def test_hr09_shadow_sidecar_optional_and_non_mutating(self):
+        models_dir = REPO_ROOT / "ML" / "models" / "hr09_ifw192s_v2"
+        if not (models_dir / "posture_rf_v2" / "manifest.json").is_file():
+            self.skipTest("HR-09 v2 exported numpy models not present")
+
+        sidecar = HR09ShadowSidecar(models_dir, enabled=True, repo_root=REPO_ROOT)
+        self.assertTrue(sidecar.available)
+        self.assertTrue(sidecar.enabled)
+
+        # Run identical synthetic frames with and without HR-09 shadow sidecar:
+        # C++17 fall_state / fall_reason / locked must be 100% identical (zero mutation)
+        with NativeHumanTracker(self.lib_path, mount_pitch_deg=26.0) as tr_a, \
+             NativeHumanTracker(self.lib_path, mount_pitch_deg=26.0) as tr_b:
+            ref_a = SilentGroundRefiner(mount_pitch_deg=26.0)
+            ref_b = SilentGroundRefiner(mount_pitch_deg=26.0)
+            saw_semantic = False
+            for fidx in range(75):
+                cells = generate_synthetic_room_cells(fidx, pitch_deg=26.0, sensor_height_m=1.35)
+                fa = step_perception_frame(cells, tr_a, seq=fidx, dt_sec=0.100, ground_refiner=ref_a)
+                fb = step_perception_frame(
+                    cells, tr_b, seq=fidx, dt_sec=0.100, ground_refiner=ref_b,
+                    hr09_sidecar=sidecar, stamp_s=fidx * 0.100,
+                )
+                self.assertEqual(fa["locked"], fb["locked"])
+                self.assertEqual(fa["fall_suspected"], fb["fall_suspected"])
+                self.assertEqual(
+                    [(t["id"], t["fall_state"], t["fall_reason"], t["voxel_count"]) for t in fa["tracks"]],
+                    [(t["id"], t["fall_state"], t["fall_reason"], t["voxel_count"]) for t in fb["tracks"]],
+                )
+                for tb in fb["tracks"]:
+                    if tb.get("semantic_label") is not None:
+                        saw_semantic = True
+                        self.assertIn("posture_probs", tb)
+                        self.assertIn("fall_event_prob", tb)
+                self.assertFalse(fb["confirmed_enabled"])
+                self.assertEqual(fb["semantic_truth"], "UNKNOWN")
+            self.assertTrue(saw_semantic)
+
+    def test_hr10_shadow_sidecar_default_enabled_non_mutating_and_zero_residue(self):
+        models_dir = find_default_hr10_models_dir(repo_root=REPO_ROOT)
+        if models_dir is None:
+            self.skipTest("HR-10 exported numpy models not present")
+
+        sidecar = HR10ShadowSidecar(models_dir, enabled=True, repo_root=REPO_ROOT)
+        self.assertTrue(sidecar.available)
+        self.assertTrue(sidecar.enabled)
+        st0 = sidecar.status_summary()
+        self.assertFalse(st0["confirmed_enabled"])
+        self.assertEqual(st0["semantic_truth"], "UNKNOWN")
+        self.assertEqual(st0["real_human_mpjpe_mm"], "UNKNOWN")
+        self.assertIsNotNone(st0["pose_model_sha256"])
+        self.assertIsNotNone(st0["posture4_model_sha256"])
+
+        # Bit-exact parity between tracker with and without HR-10 sidecar (zero mutation of C++17 rule chain)
+        with NativeHumanTracker(self.lib_path, mount_pitch_deg=26.0) as tr_a, \
+             NativeHumanTracker(self.lib_path, mount_pitch_deg=26.0) as tr_b:
+            ref_a = SilentGroundRefiner(mount_pitch_deg=26.0)
+            ref_b = SilentGroundRefiner(mount_pitch_deg=26.0)
+            saw_skel = False
+            for fidx in range(45):
+                cells = generate_synthetic_room_cells(fidx, pitch_deg=26.0, sensor_height_m=1.35)
+                fa = step_perception_frame(cells, tr_a, seq=fidx, dt_sec=0.100, ground_refiner=ref_a)
+                fb = step_perception_frame(
+                    cells, tr_b, seq=fidx, dt_sec=0.100, ground_refiner=ref_b,
+                    hr10_sidecar=sidecar, stamp_s=fidx * 0.100,
+                )
+                self.assertEqual(fa["locked"], fb["locked"])
+                self.assertEqual(fa["fall_suspected"], fb["fall_suspected"])
+                self.assertEqual(
+                    [(t["id"], t["fall_state"], t["fall_reason"], t["voxel_count"]) for t in fa["tracks"]],
+                    [(t["id"], t["fall_state"], t["fall_reason"], t["voxel_count"]) for t in fb["tracks"]],
+                )
+                for tb in fb["tracks"]:
+                    if tb.get("skeleton_3d") is not None:
+                        saw_skel = True
+                        self.assertEqual(len(tb["skeleton_3d"]), 28)
+                        self.assertEqual(len(tb["skeleton_joints_3d"]), 15)
+                        self.assertEqual(len(tb["skeleton_joint_vis"]), 15)
+                        self.assertIn(tb["hr10_posture_label"], ("none", "upright", "sit_squat_bend", "low_on_floor"))
+                        # Without HR-09, HR-10 also populates shared semantic_label cleanly
+                        self.assertEqual(tb.get("semantic_source"), "hr10")
+                        self.assertEqual(tb.get("semantic_label"), tb["hr10_posture_label"])
+                self.assertFalse(fb["confirmed_enabled"])
+                self.assertEqual(fb["semantic_truth"], "UNKNOWN")
+            self.assertTrue(saw_skel)
+
+            # Empty frame immediately yields 0 tracks and 0 active skeletons (zero ghosting)
+            empty_fb = step_perception_frame(
+                np.empty(0, dtype=HUMAN_CELL_DTYPE),
+                tr_b,
+                seq=999,
+                dt_sec=0.100,
+                ground_refiner=ref_b,
+                hr10_sidecar=sidecar,
+                stamp_s=9.9,
+            )
+            self.assertEqual(empty_fb["tracks"], [])
+            self.assertEqual(empty_fb["hr10_shadow"]["active_skeletons"], 0)
+
+        # Missing models dir degrades gracefully without crashing
+        missing = HR10ShadowSidecar(None, enabled=True, repo_root=REPO_ROOT)
+        self.assertFalse(missing.available)
+        self.assertFalse(missing.enabled)
+
+    def test_showcase_api_sources_playback_diagnostics_and_camera_guard(self):
+        sessions_dir = REPO_ROOT / "data" / "sessions"
+        sessions_list = discover_sessions(sessions_dir) if sessions_dir.is_dir() else []
+        cam_cache = SessionCameraCache(sessions_dir) if sessions_dir.is_dir() else None
+
+        refiner = SilentGroundRefiner(mount_pitch_deg=26.0)
+        mapper = StaticEnvVoxelMapper(voxel_size_m=0.06)
+        enc = RangePreview2DEncoder(downsample=2)
+        models_dir = REPO_ROOT / "ML" / "models" / "hr09_ifw192s_v2"
+        sidecar = HR09ShadowSidecar(models_dir if models_dir.is_dir() else None, enabled=False, repo_root=REPO_ROOT)
+        hr10_dir = find_default_hr10_models_dir(repo_root=REPO_ROOT)
+        hr10_sidecar = HR10ShadowSidecar(hr10_dir, enabled=False, repo_root=REPO_ROOT)
+
+        hub = HumanS3ServiceHub(
+            "展示测试",
+            input_mode="demo",
+            endpoint="synthetic://3person_room",
+            ground_refiner=refiner,
+            env_mapper=mapper,
+            hr09_sidecar=sidecar,
+            hr10_sidecar=hr10_sidecar,
+        )
+        with NativeHumanTracker(self.lib_path, mount_pitch_deg=26.0) as tr:
+            ctrl = ShowcaseController(
+                initial_source_id="demo",
+                live_enabled=False,
+                live_label="",
+                live_endpoint="",
+                live_topic="",
+                sessions_list=sessions_list,
+                grid=self.grid,
+                tracker=tr,
+                ground_refiner=refiner,
+                env_mapper=mapper,
+                preview_encoder=enc,
+                hr09_sidecar=sidecar,
+                hr10_sidecar=hr10_sidecar,
+                hub=hub,
+                slot=None,
+                default_fps=20.0,
+                loop=True,
+            )
+            stop_ev = threading.Event()
+            t_ctrl = threading.Thread(target=ctrl.run_loop, args=(stop_ev,), daemon=True)
+            server = ThreadingHTTPServer(("127.0.0.1", 0), make_service_handler(hub, controller=ctrl, camera_cache=cam_cache))
+            port = server.server_address[1]
+            t_srv = threading.Thread(target=server.serve_forever, daemon=True)
+            t_ctrl.start()
+            t_srv.start()
+            try:
+                # 1. GET /api/sources
+                with urlopen("http://127.0.0.1:{}/api/sources".format(port), timeout=3) as resp:
+                    src_data = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(src_data["ok"])
+                self.assertTrue(src_data["switchable"])
+                self.assertEqual(src_data["active_source_id"], "demo")
+                src_ids = [s["source_id"] for s in src_data["sources"]]
+                self.assertIn("demo", src_ids)
+                self.assertIn("demo6", src_ids)
+
+                # 2. POST /api/source/switch -> demo6 + invalid source rejected
+                req_sw = Request(
+                    "http://127.0.0.1:{}/api/source/switch".format(port),
+                    data=b'{"source_id":"demo6"}',
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urlopen(req_sw, timeout=3) as resp:
+                    sw_res = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(sw_res["ok"])
+                self.assertEqual(sw_res["source_id"], "demo6")
+
+                with self.assertRaises(HTTPError) as bad_sw:
+                    urlopen(Request(
+                        "http://127.0.0.1:{}/api/source/switch".format(port),
+                        data=b'{"source_id":"nonexistent"}',
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    ), timeout=3)
+                self.assertEqual(bad_sw.exception.code, 400)
+
+                # 3. POST /api/playback (pause / seek / step / speed / resume)
+                for body in (
+                    b'{"action":"pause"}',
+                    b'{"action":"seek","frame_idx":35}',
+                    b'{"action":"step"}',
+                    b'{"action":"speed","speed":2.0}',
+                    b'{"action":"resume"}',
+                ):
+                    req_pb = Request(
+                        "http://127.0.0.1:{}/api/playback".format(port),
+                        data=body,
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urlopen(req_pb, timeout=3) as resp:
+                        pb_res = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(pb_res["ok"])
+
+                # 4. GET /api/diagnostics & POST /api/hr10/toggle
+                with urlopen("http://127.0.0.1:{}/api/diagnostics".format(port), timeout=3) as resp:
+                    diag = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(diag["ok"])
+                self.assertFalse(diag["contract"]["confirmed_enabled"])
+                self.assertEqual(diag["contract"]["semantic_truth"], "UNKNOWN")
+                self.assertEqual(diag["contract"]["real_human_mpjpe_mm"], "UNKNOWN")
+                self.assertFalse(diag["contract"]["camera_enters_algorithm"])
+                self.assertFalse(diag["contract"]["hr10_mutates_rule_chain"])
+                self.assertTrue(diag["contract"]["data_dir_read_only"])
+                self.assertIn("hr10_shadow", diag["health"])
+
+                req_h10_on = Request(
+                    "http://127.0.0.1:{}/api/hr10/toggle".format(port),
+                    data=b'{"enabled":true}',
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urlopen(req_h10_on, timeout=3) as resp:
+                    h10_on = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(h10_on["ok"])
+                self.assertEqual(h10_on["enabled"], hr10_sidecar.available)
+                req_h10_off = Request(
+                    "http://127.0.0.1:{}/api/hr10/toggle".format(port),
+                    data=b'{"enabled":false}',
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urlopen(req_h10_off, timeout=3) as resp:
+                    h10_off = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(h10_off["ok"])
+                self.assertFalse(h10_off["enabled"])
+
+                # 5. GET /api/camera/frame path-traversal rejection & valid session frame if present
+                with self.assertRaises(HTTPError) as bad_cam:
+                    urlopen("http://127.0.0.1:{}/api/camera/frame?sid=../etc&frame=0".format(port), timeout=3)
+                self.assertEqual(bad_cam.exception.code, 400)
+
+                if cam_cache is not None and any(s["sid"] == "cap_20261028_houdao" and s["has_camera"] for s in sessions_list):
+                    with urlopen("http://127.0.0.1:{}/api/camera/frame?sid=cap_20261028_houdao&frame=10".format(port), timeout=3) as resp:
+                        self.assertEqual(resp.status, 200)
+                        self.assertEqual(resp.headers.get("X-Camera-Role"), "visual_reference_only")
+                        jpg = resp.read()
+                        self.assertTrue(jpg.startswith(b"\xff\xd8"))
+            finally:
+                stop_ev.set()
+                server.shutdown()
+                server.server_close()
+                t_ctrl.join(timeout=3)
+                t_srv.join(timeout=3)
+
+    def test_python38_ast_compatibility_all_container_and_web_modules(self):
+        import ast
+        py_files = sorted(list(HERE.glob("*.py")) + list((S3_DIR / "web").glob("*.py")))
+        self.assertGreaterEqual(len(py_files), 10)
+        for p in py_files:
+            src = p.read_text(encoding="utf-8")
+            ast.parse(src, filename=str(p), feature_version=(3, 8))
 
 
 if __name__ == "__main__":

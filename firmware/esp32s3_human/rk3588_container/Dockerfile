@@ -51,6 +51,10 @@ COPY deploy/rk3588_containers/human_s3/foxglove_client.py /app/foxglove_client.p
 COPY deploy/rk3588_containers/human_s3/pointcloud_grid.py /app/pointcloud_grid.py
 COPY deploy/rk3588_containers/human_s3/world_leveling.py /app/world_leveling.py
 COPY deploy/rk3588_containers/human_s3/static_env_mapper.py /app/static_env_mapper.py
+COPY deploy/rk3588_containers/human_s3/preview_2d.py /app/preview_2d.py
+COPY deploy/rk3588_containers/human_s3/hr09_shadow_adapter.py /app/hr09_shadow_adapter.py
+COPY deploy/rk3588_containers/human_s3/hr10_shadow_adapter.py /app/hr10_shadow_adapter.py
+COPY deploy/rk3588_containers/human_s3/session_catalog.py /app/session_catalog.py
 COPY deploy/rk3588_containers/human_s3/native_human_tracker.py /app/native_human_tracker.py
 COPY deploy/rk3588_containers/human_s3/human_s3_service.py /app/human_s3_service.py
 
@@ -60,7 +64,7 @@ RUN g++ -O3 -std=c++17 -shared -fPIC -Wall -Wextra -Werror \
         /app/human_core_c_api.cpp \
         /app/core/human_tracker.cpp \
         -o /app/libhuman_tracker.so && \
-    python3 -B -W error -c "import sys; sys.path.insert(0, '/app'); import native_human_tracker, pointcloud_grid, foxglove_client, world_leveling, static_env_mapper, human_s3_service; t = native_human_tracker.NativeHumanTracker('/app/libhuman_tracker.so'); assert t.workspace_bytes == 1032192; t.close(); print('HUMAN_S3_3D_IMAGE_VERIFY_OK', t.workspace_bytes, t.tracker_bytes)"
+    python3 -B -W error -c "import sys; sys.path.insert(0, '/app'); import native_human_tracker, pointcloud_grid, foxglove_client, world_leveling, static_env_mapper, preview_2d, hr09_shadow_adapter, hr10_shadow_adapter, session_catalog, human_s3_service; t = native_human_tracker.NativeHumanTracker('/app/libhuman_tracker.so'); assert t.workspace_bytes == 1032192; t.close(); print('HUMAN_S3_3D_IMAGE_VERIFY_OK', t.workspace_bytes, t.tracker_bytes)"
 
 EXPOSE 8896
 

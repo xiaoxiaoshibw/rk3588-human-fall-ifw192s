@@ -462,6 +462,7 @@ class SilentGroundRefiner:
         if settings:
             cfg.update(settings)
         self.settings = cfg
+        self._lock = threading.RLock()
 
         self._stage = STAGE_GRAVITY_ONLY
         self._normal = self.gravity.snapshot()["up"]
@@ -484,23 +485,24 @@ class SilentGroundRefiner:
 
     def reset(self):
         snap = self.gravity.snapshot()
-        self._stage = STAGE_GRAVITY_ONLY
-        self._normal = snap["up"]
-        self._offset_m = None
-        self._source = snap["source"]
-        self._quality = None
-        self._revision += 1
-        self._sha = _plane_sha(self._normal, self._offset_m, self._stage, self._source)
-        self._last_gravity_rev = snap["revision"]
-        self._frames_seen = 0
-        self._checks_run = 0
-        self._last_check_reason = "reset"
-        self._consensus_buf.clear()
-        self._shift_buf.clear()
-        self._foot_samples.clear()
-        self._foot_offset_m = None
-        self._foot_consistent = None
-        self._foot_residual_m = None
+        with self._lock:
+            self._stage = STAGE_GRAVITY_ONLY
+            self._normal = snap["up"]
+            self._offset_m = None
+            self._source = snap["source"]
+            self._quality = None
+            self._revision += 1
+            self._sha = _plane_sha(self._normal, self._offset_m, self._stage, self._source)
+            self._last_gravity_rev = snap["revision"]
+            self._frames_seen = 0
+            self._checks_run = 0
+            self._last_check_reason = "reset"
+            self._consensus_buf.clear()
+            self._shift_buf.clear()
+            self._foot_samples.clear()
+            self._foot_offset_m = None
+            self._foot_consistent = None
+            self._foot_residual_m = None
 
     def seed_saved_plane(self, plane_dict):
         """Restore a previously persisted refined_plane on boot (live refiner continues verifying)."""
@@ -523,26 +525,28 @@ class SilentGroundRefiner:
             return False
         if not (self.settings["min_sensor_height_m"] <= off <= self.settings["max_sensor_height_m"]):
             return False
-        self._commit(
-            STAGE_REFINED_PLANE,
-            n_vec,
-            off,
-            "persisted_env_map_plane",
-            quality=plane_dict.get("quality"),
-        )
-        self._last_check_reason = "loaded_from_saved_map"
+        with self._lock:
+            self._commit(
+                STAGE_REFINED_PLANE,
+                n_vec,
+                off,
+                "persisted_env_map_plane",
+                quality=plane_dict.get("quality"),
+            )
+            self._last_check_reason = "loaded_from_saved_map"
         return True
 
     def _commit(self, stage, normal, offset_m, source, quality=None):
-        self._stage = stage
-        self._normal = _unit_vec(normal)
-        self._offset_m = None if offset_m is None else float(offset_m)
-        self._source = str(source)
-        if quality is not None:
-            self._quality = dict(quality)
-        self._revision += 1
-        self._sha = _plane_sha(self._normal, self._offset_m, self._stage, self._source)
-        self._update_foot_consistency()
+        with self._lock:
+            self._stage = stage
+            self._normal = _unit_vec(normal)
+            self._offset_m = None if offset_m is None else float(offset_m)
+            self._source = str(source)
+            if quality is not None:
+                self._quality = dict(quality)
+            self._revision += 1
+            self._sha = _plane_sha(self._normal, self._offset_m, self._stage, self._source)
+            self._update_foot_consistency()
 
     def _update_foot_consistency(self):
         if self._stage != STAGE_REFINED_PLANE or self._offset_m is None or self._foot_offset_m is None:
@@ -560,89 +564,92 @@ class SilentGroundRefiner:
         cfg = self.settings
         if not (cfg["min_sensor_height_m"] <= est_offset <= cfg["max_sensor_height_m"]):
             return False
-        self._foot_samples.append((est_offset, float(horiz_u), float(horiz_v)))
-        if len(self._foot_samples) > cfg["foot_max_history"]:
-            self._foot_samples = self._foot_samples[-cfg["foot_max_history"]:]
-        n = len(self._foot_samples)
-        if n < cfg["foot_min_samples"]:
+        snap = self.gravity.snapshot()
+        with self._lock:
+            self._foot_samples.append((est_offset, float(horiz_u), float(horiz_v)))
+            if len(self._foot_samples) > cfg["foot_max_history"]:
+                self._foot_samples = self._foot_samples[-cfg["foot_max_history"]:]
+            n = len(self._foot_samples)
+            if n < cfg["foot_min_samples"]:
+                return False
+            us = [s[1] for s in self._foot_samples]
+            vs = [s[2] for s in self._foot_samples]
+            travel = math.hypot(max(us) - min(us), max(vs) - min(vs))
+            if travel < cfg["foot_min_travel_m"] and n < cfg["foot_fallback_min_samples"]:
+                return False
+            med_offset = float(np.median([s[0] for s in self._foot_samples]))
+            self._foot_offset_m = med_offset
+            self._update_foot_consistency()
+            if self._stage == STAGE_GRAVITY_ONLY:
+                self._commit(
+                    STAGE_FOOT_ANCHORED,
+                    snap["up"],
+                    med_offset,
+                    "foot_anchored_" + snap["source"],
+                    quality={"foot_samples": n, "foot_travel_m": round(travel, 3)},
+                )
+                return True
+            if self._stage == STAGE_FOOT_ANCHORED and abs(med_offset - float(self._offset_m)) >= cfg["shift_offset_m"]:
+                self._commit(
+                    STAGE_FOOT_ANCHORED,
+                    snap["up"],
+                    med_offset,
+                    "foot_anchored_" + snap["source"],
+                    quality={"foot_samples": n, "foot_travel_m": round(travel, 3)},
+                )
+                return True
             return False
-        us = [s[1] for s in self._foot_samples]
-        vs = [s[2] for s in self._foot_samples]
-        travel = math.hypot(max(us) - min(us), max(vs) - min(vs))
-        if travel < cfg["foot_min_travel_m"] and n < cfg["foot_fallback_min_samples"]:
-            return False
-        med_offset = float(np.median([s[0] for s in self._foot_samples]))
-        self._foot_offset_m = med_offset
-        self._update_foot_consistency()
-        if self._stage == STAGE_GRAVITY_ONLY:
-            snap = self.gravity.snapshot()
-            self._commit(
-                STAGE_FOOT_ANCHORED,
-                snap["up"],
-                med_offset,
-                "foot_anchored_" + snap["source"],
-                quality={"foot_samples": n, "foot_travel_m": round(travel, 3)},
-            )
-            return True
-        if self._stage == STAGE_FOOT_ANCHORED and abs(med_offset - float(self._offset_m)) >= cfg["shift_offset_m"]:
-            snap = self.gravity.snapshot()
-            self._commit(
-                STAGE_FOOT_ANCHORED,
-                snap["up"],
-                med_offset,
-                "foot_anchored_" + snap["source"],
-                quality={"foot_samples": n, "foot_travel_m": round(travel, 3)},
-            )
-            return True
-        return False
 
     def is_check_due(self):
-        next_idx = self._frames_seen + 1
-        interval = (
-            self.settings["check_interval_steady"]
-            if self._stage == STAGE_REFINED_PLANE
-            else self.settings["check_interval_converging"]
-        )
-        return (next_idx == 1) or (next_idx % interval == 0)
+        with self._lock:
+            next_idx = self._frames_seen + 1
+            interval = (
+                self.settings["check_interval_steady"]
+                if self._stage == STAGE_REFINED_PLANE
+                else self.settings["check_interval_converging"]
+            )
+            return (next_idx == 1) or (next_idx % interval == 0)
 
     def observe_frame(self, static_xyz, force_check=False):
-        self._frames_seen += 1
         changed = False
         snap = self.gravity.snapshot()
-        if snap["revision"] != self._last_gravity_rev:
-            self._last_gravity_rev = snap["revision"]
-            if self._stage == STAGE_GRAVITY_ONLY:
-                self._commit(STAGE_GRAVITY_ONLY, snap["up"], None, snap["source"])
-                changed = True
-            elif self._stage == STAGE_FOOT_ANCHORED:
-                self._commit(STAGE_FOOT_ANCHORED, snap["up"], self._offset_m, "foot_anchored_" + snap["source"])
-                changed = True
-
         cfg = self.settings
-        interval = (
-            cfg["check_interval_steady"]
-            if self._stage == STAGE_REFINED_PLANE
-            else cfg["check_interval_converging"]
-        )
-        due = force_check or (self._frames_seen == 1) or (self._frames_seen % interval == 0)
-        if not due or static_xyz is None or len(static_xyz) == 0:
-            return changed
+        with self._lock:
+            self._frames_seen += 1
+            if snap["revision"] != self._last_gravity_rev:
+                self._last_gravity_rev = snap["revision"]
+                if self._stage == STAGE_GRAVITY_ONLY:
+                    self._commit(STAGE_GRAVITY_ONLY, snap["up"], None, snap["source"])
+                    changed = True
+                elif self._stage == STAGE_FOOT_ANCHORED:
+                    self._commit(STAGE_FOOT_ANCHORED, snap["up"], self._offset_m, "foot_anchored_" + snap["source"])
+                    changed = True
 
-        self._checks_run += 1
+            interval = (
+                cfg["check_interval_steady"]
+                if self._stage == STAGE_REFINED_PLANE
+                else cfg["check_interval_converging"]
+            )
+            due = force_check or (self._frames_seen == 1) or (self._frames_seen % interval == 0)
+            if not due or static_xyz is None or len(static_xyz) == 0:
+                return changed
+            self._checks_run += 1
+
         max_tilt = (
             cfg["max_tilt_diff_imu_deg"]
             if snap["source"] == "imu_static_gravity"
             else cfg["max_tilt_diff_nominal_deg"]
         )
         cand, reason = fit_low_plane_candidate(static_xyz, snap["up"], cfg, max_tilt)
-        if cand is None:
-            self._last_check_reason = reason
-            return changed
+        with self._lock:
+            if cand is None:
+                self._last_check_reason = reason
+                return changed
 
-        self._last_check_reason = "candidate_accepted"
-        if self._stage != STAGE_REFINED_PLANE:
-            return self._accumulate_consensus(cand) or changed
-        return self._monitor_steady_shift(cand) or changed
+            self._last_check_reason = "candidate_accepted"
+            if self._stage != STAGE_REFINED_PLANE:
+                return self._accumulate_consensus(cand) or changed
+            return self._monitor_steady_shift(cand) or changed
 
     def _accumulate_consensus(self, cand):
         cfg = self.settings
@@ -722,48 +729,61 @@ class SilentGroundRefiner:
 
     @property
     def stage(self):
-        return self._stage
+        with self._lock:
+            return self._stage
 
     @property
     def normal(self):
-        return self._normal.copy()
+        with self._lock:
+            return self._normal.copy()
 
     @property
     def offset_m(self):
-        return self._offset_m
+        with self._lock:
+            return self._offset_m
 
     @property
     def effective_offset_m(self):
-        return float(self._offset_m) if self._offset_m is not None else float(self.settings["nominal_display_offset_m"])
+        with self._lock:
+            return float(self._offset_m) if self._offset_m is not None else float(self.settings["nominal_display_offset_m"])
 
     @property
     def revision(self):
-        return self._revision
+        with self._lock:
+            return self._revision
 
     @property
     def sha256(self):
-        return self._sha
+        with self._lock:
+            return self._sha
+
+    @property
+    def frames_seen(self):
+        with self._lock:
+            return self._frames_seen
 
     def summary_dict(self):
         gsnap = self.gravity.snapshot()
-        return {
-            "stage": self._stage,
-            "source": self._source,
-            "normal": [round(float(v), 6) for v in self._normal],
-            "offset_m": None if self._offset_m is None else round(float(self._offset_m), 5),
-            "effective_offset_m": round(self.effective_offset_m, 5),
-            "offset_available": self._offset_m is not None,
-            "gravity_source": gsnap["source"],
-            "imu_samples": gsnap["imu_samples"],
-            "imu_rejected": gsnap["imu_rejected"],
-            "imu_extrinsics_verified": False,
-            "revision": self._revision,
-            "sha256": self._sha,
-            "frames_seen": self._frames_seen,
-            "checks_run": self._checks_run,
-            "last_check_reason": self._last_check_reason,
-            "quality": dict(self._quality) if self._quality is not None else None,
-            "foot_consistent": self._foot_consistent,
-            "foot_residual_m": None if self._foot_residual_m is None else round(self._foot_residual_m, 4),
-            "physical_ground_truth": "UNKNOWN",
-        }
+        with self._lock:
+            eff_off = float(self._offset_m) if self._offset_m is not None else float(self.settings["nominal_display_offset_m"])
+            return {
+                "stage": self._stage,
+                "source": self._source,
+                "normal": [round(float(v), 6) for v in self._normal],
+                "offset_m": None if self._offset_m is None else round(float(self._offset_m), 5),
+                "effective_offset_m": round(eff_off, 5),
+                "offset_available": self._offset_m is not None,
+                "gravity_source": gsnap["source"],
+                "imu_samples": gsnap["imu_samples"],
+                "imu_rejected": gsnap["imu_rejected"],
+                "imu_extrinsics_verified": False,
+                "revision": self._revision,
+                "sha256": self._sha,
+                "frames_seen": self._frames_seen,
+                "checks_run": self._checks_run,
+                "last_check_reason": self._last_check_reason,
+                "quality": dict(self._quality) if self._quality is not None else None,
+                "foot_consistent": self._foot_consistent,
+                "foot_residual_m": None if self._foot_residual_m is None else round(self._foot_residual_m, 4),
+                "physical_ground_truth": "UNKNOWN",
+            }

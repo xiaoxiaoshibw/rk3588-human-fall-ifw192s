@@ -874,7 +874,7 @@ HUMAN_API uint32_t human_grid_encode_xyz_ring(void* raw_grid,
         }
 
         const uint16_t r_mm = static_cast<uint16_t>(
-            std::max(1.0f, std::min(65535.0f, std::sqrt(r2) * 1000.0f + 0.5f)));
+            std::max(1.0f, std::min(65535.0f, std::nearbyintf(std::sqrt(r2) * 1000.0f))));
 
         if (g->cell_gen[cell] != gen) {
             if (out_n >= max_out) continue;

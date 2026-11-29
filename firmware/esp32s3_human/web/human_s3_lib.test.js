@@ -1,0 +1,143 @@
+"use strict";
+
+const assert = require("assert");
+const lib = require("./vendor/human_s3_lib.js");
+
+function run() {
+  // 1. Fall state & reason Chinese mapping
+  assert.strictEqual(lib.fallStateInfo("UPRIGHT").label, "直立正常");
+  assert.strictEqual(lib.fallStateInfo("FALLING").label, "下降 / 低位监测");
+  assert.strictEqual(lib.fallStateInfo("FALL_SUSPECTED").label, "疑似跌倒告警");
+  assert.strictEqual(lib.fallStateInfo("NON_EXISTENT").label, "状态未知");
+  assert.strictEqual(lib.fallReasonZh("FAST_KINEMATIC"), "快速运动学坍塌");
+  assert.strictEqual(lib.fallReasonZh("SLOW_DESCENT"), "缓慢倒地低位保持");
+
+  // 2. Semantic label & HR-09 candidate state mapping
+  assert.strictEqual(lib.semanticInfo("sit_squat_bend").shortLabel, "坐蹲弯腰");
+  assert.strictEqual(lib.semanticInfo("low_on_floor").shortLabel, "低位倒地");
+  assert.strictEqual(lib.semanticInfo(null).shortLabel, "纯几何");
+  assert.strictEqual(lib.hr09StateZh("fall_candidate_active"), "时序跌倒候选触发 (非真值)");
+
+  // 3. Kinematic pure-geometry activity inference
+  assert.strictEqual(
+    lib.inferKinematicActivity({ fall_state: "FALL_SUSPECTED", height_m: 0.30, drop_m: 1.35 }).code,
+    "fall_suspected"
+  );
+  assert.strictEqual(
+    lib.inferKinematicActivity({ fall_state: "FALLING", height_m: 0.72, drop_m: 0.65 }).code,
+    "low_bend"
+  );
+  assert.strictEqual(
+    lib.inferKinematicActivity({ fall_state: "UPRIGHT", height_m: 1.70, horiz_speed_mps: 0.65 }).code,
+    "walking"
+  );
+  assert.strictEqual(
+    lib.inferKinematicActivity({ fall_state: "UPRIGHT", height_m: 1.70, horiz_speed_mps: 0.02, still_sec: 3.5 }).code,
+    "standing_still"
+  );
+  assert.strictEqual(lib.inferKinematicActivity({ fall_state: "UPRIGHT" }).pureGeometry, true);
+
+  // 4. Depth palette roundtrip estimation (matches preview_2d.py palette)
+  assert.strictEqual(lib.estimateRangeFromRgb(8, 13, 22, 0.3, 7.5), null);
+  const idxNear = 1;
+  const nearEst = lib.estimateRangeFromRgb(
+    lib.DEPTH_PALETTE_LUT[idxNear * 3],
+    lib.DEPTH_PALETTE_LUT[idxNear * 3 + 1],
+    lib.DEPTH_PALETTE_LUT[idxNear * 3 + 2],
+    0.3,
+    7.5
+  );
+  assert.ok(Math.abs(nearEst - 0.3) < 0.05, "near estimate mismatch: " + nearEst);
+  const idxMid = 128;
+  const midEst = lib.estimateRangeFromRgb(
+    lib.DEPTH_PALETTE_LUT[idxMid * 3],
+    lib.DEPTH_PALETTE_LUT[idxMid * 3 + 1],
+    lib.DEPTH_PALETTE_LUT[idxMid * 3 + 2],
+    0.3,
+    7.5
+  );
+  assert.ok(Math.abs(midEst - 3.9) < 0.08, "mid estimate mismatch: " + midEst);
+
+  // 5. Voxel coloring modes (state / height / semantic)
+  const trFall = { id: 2, fall_state: "FALL_SUSPECTED", semantic_label: "low_on_floor" };
+  const trBend = { id: 4, fall_state: "UPRIGHT", semantic_label: "sit_squat_bend" };
+  assert.strictEqual(lib.resolveVoxelColorHex(trFall, "state", 0.3), 0xff4d6d);
+  assert.strictEqual(lib.resolveVoxelColorHex(trBend, "semantic", 0.9), 0xffb84d);
+  const hLow = lib.resolveVoxelColorHex(trBend, "height", 0.0);
+  const hHigh = lib.resolveVoxelColorHex(trBend, "height", 1.85);
+  assert.notStrictEqual(hLow, hHigh);
+
+  // 6. Track summary aggregation
+  const summary = lib.summarizeTracks([
+    { id: 1, fall_state: "UPRIGHT", horiz_speed_mps: 0.6, voxel_count: 300, points: 1000, semantic_label: "upright" },
+    { id: 2, fall_state: "FALL_SUSPECTED", horiz_speed_mps: 0.1, voxel_count: 250, points: 800, semantic_label: "low_on_floor" },
+    { id: 3, fall_state: "FALLING", horiz_speed_mps: 0.05, voxel_count: 200, points: 600, semantic_label: "sit_squat_bend" },
+  ]);
+  assert.strictEqual(summary.total, 3);
+  assert.strictEqual(summary.upright, 1);
+  assert.strictEqual(summary.falling, 1);
+  assert.strictEqual(summary.suspected, 1);
+  assert.strictEqual(summary.sitSquat, 1);
+  assert.strictEqual(summary.lowOnFloor, 1);
+  assert.strictEqual(summary.totalVoxels, 750);
+
+  // 7. Latency grading & event filtering
+  assert.strictEqual(lib.gradeLatency(18.5).level, "ok");
+  assert.strictEqual(lib.gradeLatency(52.0).level, "warn");
+  assert.strictEqual(lib.gradeLatency(92.0).level, "err");
+
+  const evs = [
+    { kind: "fall", text: "ID #1 状态 FALLING -> FALL_SUSPECTED" },
+    { kind: "lock", text: "锁定目标 ID #1" },
+    { kind: "info", text: "静态环境已持久化保存" },
+    { kind: "status", text: "切换展示数据源 -> demo6" },
+  ];
+  assert.strictEqual(lib.filterEvents(evs, "all").length, 4);
+  assert.strictEqual(lib.filterEvents(evs, "alert").length, 1);
+  assert.strictEqual(lib.filterEvents(evs, "track").length, 1);
+  assert.strictEqual(lib.filterEvents(evs, "env").length, 2);
+
+  // 8. Binary int16 base64 decoder & HTML escaping
+  const buf = Buffer.alloc(6);
+  buf.writeInt16LE(-12, 0);
+  buf.writeInt16LE(34, 2);
+  buf.writeInt16LE(56, 4);
+  const triples = lib.decodeInt16Triples(buf.toString("base64"));
+  assert.deepStrictEqual(Array.from(triples), [-12, 34, 56]);
+  assert.strictEqual(lib.escapeHtml('<script>"x"</script>'), "&lt;script&gt;&quot;x&quot;&lt;/script&gt;");
+
+  // 9. HR-10 SKEL15 bone palette, action9 labels, skeleton summary & HR-10 event filter
+  assert.strictEqual(lib.SKEL15_BONE_HEX.length, 14);
+  assert.strictEqual(lib.skel15BoneHex(0), 0xffd166);
+  assert.strictEqual(lib.skel15BoneHex(2), 0x38d9f5);
+  assert.strictEqual(lib.skel15BoneHex(99), 0x38d9f5);
+  assert.strictEqual(lib.action9Zh("bend_tie_shoe"), "弯腰/系鞋带");
+  assert.strictEqual(lib.action9Zh("fall_backward"), "后倒姿态");
+  assert.strictEqual(lib.action9Zh(null), "-");
+
+  const fakeSkel28 = Array.from({ length: 28 }, (_, i) => [i * 0.01, 0, 1.0]);
+  const skSum = lib.summarizeSkeletonTrack({
+    skeleton_3d: fakeSkel28,
+    skeleton_joint_vis: Array(15).fill(0.8),
+    hr10_height_m: 1.73,
+    hr10_height_locked: true,
+    hr10_posture_label: "low_on_floor",
+    hr10_posture_confidence: 0.96,
+    hr10_action9_label: "fall_backward",
+    hr10_fall_event_prob: 0.82,
+  });
+  assert.strictEqual(skSum.active, true);
+  assert.strictEqual(skSum.vertices, 28);
+  assert.strictEqual(skSum.bones, 14);
+  assert.strictEqual(skSum.heightM, 1.73);
+  assert.strictEqual(skSum.locked, true);
+  assert.ok(Math.abs(skSum.visMean - 0.8) < 1e-6);
+  assert.strictEqual(lib.summarizeSkeletonTrack({ id: 1 }).active, false);
+
+  const evsHr10 = evs.concat([{ kind: "info", text: "HR-10 SKEL15 3D骨架影子已启用 (confirmed=false)" }]);
+  assert.strictEqual(lib.filterEvents(evsHr10, "env").length, 3);
+
+  console.log("human_s3_lib.test.js: ALL 9 ASSERTION GROUPS PASSED");
+}
+
+run();

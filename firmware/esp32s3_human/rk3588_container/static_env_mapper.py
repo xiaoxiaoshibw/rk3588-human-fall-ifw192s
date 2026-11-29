@@ -290,7 +290,9 @@ class StaticEnvVoxelMapper:
             max_voxels = self.max_voxels
 
             # Fast C-level set difference avoids iterating already-promoted steady-state voxels in Python
-            unseen_keys = set(keys).difference(promoted) if promoted else keys
+            # Always deduplicate within a frame even before any voxels are promoted.
+            key_set = set(keys)
+            unseen_keys = key_set.difference(promoted) if promoted else key_set
             promoted_now = 0
             for k in unseen_keys:
                 h = cand_hits.get(k)
@@ -417,10 +419,15 @@ class StaticEnvVoxelMapper:
         self._cache_version = self._map_version
 
     def status_summary(self):
-        """O(1) lightweight metadata included in SSE frames & /healthz (never runs voxel classification on hot path)."""
+        """Lightweight metadata included in SSE frames & /healthz.
+
+        Refreshes cached class counts only when map_version actually incremented (rare),
+        keeping hot-path cost O(1) while guaranteeing floor + wall + furniture == total.
+        """
         with self._lock:
+            if self._cache_version != self._map_version:
+                self._refresh_cache_locked()
             counts = dict(self._cached_counts)
-            counts["total"] = len(self._promoted)
             return {
                 "map_version": self._map_version,
                 "voxel_size_m": self.voxel_size_m,
@@ -429,6 +436,8 @@ class StaticEnvVoxelMapper:
                 "loaded_from_disk": self._loaded_from_disk,
                 "frames_ingested": self._frames_ingested,
                 "candidate_voxels": len(self._cand_hits),
+                "promoted_total": len(self._promoted),
+                "pending_promoted": self._pending_new_voxels,
                 "counts": counts,
                 "bounds_m": {
                     "min": list(self._cached_bounds["min"]),
