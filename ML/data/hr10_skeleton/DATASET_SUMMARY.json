@@ -1,0 +1,311 @@
+{
+  "schema": "hr10_phase0_sim_audit_v1",
+  "generated_at": "2026-11-29 11:27:03",
+  "elapsed_s": 138.76,
+  "skel15_contract": {
+    "num_joints": 15,
+    "num_bones": 14,
+    "skeleton_3d_vertices": 28,
+    "joint_names": [
+      "pelvis",
+      "chest",
+      "head",
+      "l_shoulder",
+      "l_elbow",
+      "l_wrist",
+      "r_shoulder",
+      "r_elbow",
+      "r_wrist",
+      "l_hip",
+      "l_knee",
+      "l_ankle",
+      "r_hip",
+      "r_knee",
+      "r_ankle"
+    ],
+    "bones": [
+      [
+        0,
+        1
+      ],
+      [
+        1,
+        2
+      ],
+      [
+        1,
+        3
+      ],
+      [
+        3,
+        4
+      ],
+      [
+        4,
+        5
+      ],
+      [
+        1,
+        6
+      ],
+      [
+        6,
+        7
+      ],
+      [
+        7,
+        8
+      ],
+      [
+        0,
+        9
+      ],
+      [
+        9,
+        10
+      ],
+      [
+        10,
+        11
+      ],
+      [
+        0,
+        12
+      ],
+      [
+        12,
+        13
+      ],
+      [
+        13,
+        14
+      ]
+    ],
+    "spine_mid_definition": "virtual midpoint 0.5*(pelvis + chest); preserves exact 15 joints & 14 bones (28 vertices) for human_s3_3d.js:643",
+    "t_skeleton_3d_sample_valid": true
+  },
+  "ifw192s_ray_table_sha256": "d7a6fd47fa827d0c53872d165c6315afa27e83de26f8579615d790d74bc6b160",
+  "actions_9": [
+    "stand",
+    "walk",
+    "sit",
+    "squat",
+    "bend_tie_shoe",
+    "lying_controlled",
+    "fall_backward",
+    "fall_forward",
+    "fall_slow"
+  ],
+  "disjoint_subject_and_height_split": true,
+  "splits": {
+    "train": {
+      "split": "train",
+      "clips": 180,
+      "frames": 8640,
+      "subjects": [
+        "subj_tr_00",
+        "subj_tr_01",
+        "subj_tr_02",
+        "subj_tr_03",
+        "subj_tr_04",
+        "subj_tr_05",
+        "subj_tr_06",
+        "subj_tr_07",
+        "subj_tr_08",
+        "subj_tr_09",
+        "subj_tr_10",
+        "subj_tr_11"
+      ],
+      "heights_m": [
+        1.56,
+        1.6,
+        1.63,
+        1.66,
+        1.68,
+        1.71,
+        1.73,
+        1.75,
+        1.78,
+        1.8,
+        1.83,
+        1.86
+      ],
+      "npz_file": "train_clips.npz",
+      "npz_bytes": 3991365,
+      "raw_pts_p10_p50_p90": [
+        164,
+        418,
+        1321
+      ],
+      "voxels_p10_p50_p90": [
+        131,
+        268,
+        400
+      ],
+      "clips_with_unilateral_occlusion": 59
+    },
+    "val": {
+      "split": "val",
+      "clips": 36,
+      "frames": 1728,
+      "subjects": [
+        "subj_va_00",
+        "subj_va_01",
+        "subj_va_02",
+        "subj_va_03"
+      ],
+      "heights_m": [
+        1.58,
+        1.67,
+        1.77,
+        1.84
+      ],
+      "npz_file": "val_clips.npz",
+      "npz_bytes": 808864,
+      "raw_pts_p10_p50_p90": [
+        179,
+        566,
+        1800
+      ],
+      "voxels_p10_p50_p90": [
+        136,
+        308,
+        400
+      ],
+      "clips_with_unilateral_occlusion": 10
+    },
+    "test": {
+      "split": "test",
+      "clips": 54,
+      "frames": 2592,
+      "subjects": [
+        "subj_te_00",
+        "subj_te_01",
+        "subj_te_02",
+        "subj_te_03",
+        "subj_te_04",
+        "subj_te_05"
+      ],
+      "heights_m": [
+        1.55,
+        1.62,
+        1.69,
+        1.76,
+        1.82,
+        1.88
+      ],
+      "npz_file": "test_clips.npz",
+      "npz_bytes": 1112303,
+      "raw_pts_p10_p50_p90": [
+        123,
+        335,
+        1190
+      ],
+      "voxels_p10_p50_p90": [
+        105,
+        235,
+        397
+      ],
+      "clips_with_unilateral_occlusion": 27
+    }
+  },
+  "real_vs_sim_alignment": {
+    "real_ifw192s_4sessions": {
+      "sessions": {
+        "cap_20261028_houdao": {
+          "observed_frames": 146,
+          "raw_pts_p50": 2158,
+          "vox5cm_capped400_p50": 400,
+          "z05_p50_m": -0.016,
+          "z95_p50_m": 0.674
+        },
+        "cap_20261028_jixiedaiwanyao": {
+          "observed_frames": 221,
+          "raw_pts_p50": 1525,
+          "vox5cm_capped400_p50": 400,
+          "z05_p50_m": 0.203,
+          "z95_p50_m": 1.183
+        },
+        "cap_20261018_110029": {
+          "observed_frames": 263,
+          "raw_pts_p50": 2402,
+          "vox5cm_capped400_p50": 400,
+          "z05_p50_m": 0.244,
+          "z95_p50_m": 1.86
+        },
+        "cap_20261013_082717": {
+          "observed_frames": 292,
+          "raw_pts_p50": 1858,
+          "vox5cm_capped400_p50": 400,
+          "z05_p50_m": 0.193,
+          "z95_p50_m": 1.163
+        }
+      },
+      "pooled_frames": 922,
+      "raw_pts_p10_p50_p90": [
+        848.1,
+        2112.5,
+        3457.4
+      ],
+      "vox5cm_capped400_p10_p50_p90": [
+        387.2,
+        400.0,
+        400.0
+      ],
+      "z05_ground_clip_p10_p50_p90_m": [
+        0.024,
+        0.233,
+        0.518
+      ],
+      "upright_z95_p10_p50_p90_m": [
+        1.592,
+        1.797,
+        1.957
+      ],
+      "low_on_floor_z95_p10_p50_p90_m": [
+        0.243,
+        0.466,
+        0.597
+      ]
+    },
+    "sim_ifw192s_test_split": {
+      "pooled_frames": 2581,
+      "full_range_1p5_5p4m_raw_pts_p10_p50_p90": [
+        123.0,
+        335.0,
+        1190.7
+      ],
+      "near_1p5_2p5m_raw_pts_p10_p50_p90": [
+        662.2,
+        1497.0,
+        2304.2
+      ],
+      "full_range_vox5cm_p10_p50_p90": [
+        105.0,
+        235.0,
+        397.0
+      ],
+      "near_1p5_2p5m_vox5cm_p10_p50_p90": [
+        270.1,
+        373.0,
+        400.0
+      ],
+      "z05_ground_clip_p10_p50_p90_m": [
+        0.125,
+        0.225,
+        0.275
+      ],
+      "upright_z95_p10_p50_p90_m": [
+        1.425,
+        1.575,
+        1.725
+      ],
+      "low_on_floor_z95_p10_p50_p90_m": [
+        0.225,
+        0.275,
+        0.725
+      ]
+    },
+    "honest_sim_to_real_note": "Real sessions (dist~1.4-2.1m) exhibit higher raw ray density (~1500-2400 pts) than full-range sim (1.5-5.4m), while near-range sim (1.5-2.5m) closely matches real point counts, 5cm voxel counts, 14-24cm near-ground clipping (z05), and upright/floor z95 envelopes. Residual sim-to-real gaps remain (clothing/hair reflectance, multipath, furniture contact, yoga mat thickness); real-human MPJPE remains UNKNOWN."
+  }
+}

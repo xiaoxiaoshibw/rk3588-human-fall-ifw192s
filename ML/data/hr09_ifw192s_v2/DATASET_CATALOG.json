@@ -1,0 +1,664 @@
+{
+  "schema": "hr09_dataset_catalog_v2",
+  "generated_at": "2026-11-28 23:04:01",
+  "data_dir_read_only": true,
+  "frame_feature_sha256": "6d437bc25fe95185e05a9499ef30f287644fd1f97d955b88281b2e9dd3406942",
+  "grid_sha256": "e3bbe9149b461fb02960880bc538288103886228384b73eb430b5618fd9cf49f",
+  "total_sessions": 17,
+  "total_frames": 4748,
+  "category_session_counts": {
+    "lying": 5,
+    "sit": 2,
+    "squat": 3,
+    "none": 2,
+    "walk": 1,
+    "stand_walk": 1,
+    "fall": 3
+  },
+  "all_z_band_consistent": true,
+  "posture_classes": [
+    "none",
+    "upright",
+    "sit_squat_bend",
+    "lying_controlled",
+    "fall_staged"
+  ],
+  "causal_kin_names": [
+    "centroid_height_m",
+    "top_height_m",
+    "bottom_height_m",
+    "vertical_span_m",
+    "horiz_extent_m",
+    "aspect_ratio",
+    "inclination_deg",
+    "axis_valid",
+    "vertical_vel_mps",
+    "top_vel_mps",
+    "top_acc_mps2",
+    "log_points",
+    "dt_s",
+    "observed"
+  ],
+  "rf51_names": [
+    "n_pts",
+    "min_pts",
+    "max_pts",
+    "i_mean",
+    "i_std",
+    "x_p10",
+    "x_p50",
+    "x_p90",
+    "y_p10",
+    "y_p50",
+    "y_p90",
+    "z_p10",
+    "z_p50",
+    "z_p90",
+    "zb_03",
+    "zb_036",
+    "zb_069",
+    "zb_0912",
+    "zb_1215",
+    "zb_1518",
+    "zb_1822",
+    "zb_2226",
+    "zb_26up",
+    "cx",
+    "cy",
+    "cz",
+    "cov_xx",
+    "cov_xy",
+    "cov_xz",
+    "cov_yy",
+    "cov_yz",
+    "cov_zz",
+    "pca_ev0",
+    "pca_ev1",
+    "pca_ev2",
+    "pca_r01",
+    "pca_r12",
+    "pca_axis0_z",
+    "pca_axis1_z",
+    "pca_axis2_z",
+    "r_xy_spread",
+    "z_range",
+    "z_tilt_log",
+    "upright_score",
+    "i_p10",
+    "i_p50",
+    "i_p90",
+    "pca_r02",
+    "pca_shape_spread",
+    "n_pts_ratio_near",
+    "z_max"
+  ],
+  "semantic_honesty": {
+    "staged_actions": true,
+    "independent_multi_subject_clinical_gt": false,
+    "labels_provenance": "synchronized camera.mjpeg visual inspection (6 sessions) + meta.name & leveled LiDAR inspection (11 sessions)",
+    "real_world_accuracy_recall_fp_rate": "UNKNOWN"
+  },
+  "sessions": [
+    {
+      "sid": "cap_20261013_082623",
+      "meta_name": "受控躺下_正向",
+      "hr09_category": "lying",
+      "evidence_source": "meta_name_and_lidar_visual",
+      "subject_group": "oct13_actor",
+      "frames": 295,
+      "non_none_declared": 295,
+      "non_none_roi_valid": 295,
+      "causal_obs_frames": 35,
+      "causal_rule_susp_frames": 0,
+      "z_band_by_fine_posture": {
+        "lying_controlled": {
+          "frames": 89,
+          "z_p95_min": 0.482,
+          "z_p95_median": 0.495,
+          "z_p95_max": 0.565
+        },
+        "sit_squat_bend": {
+          "frames": 80,
+          "z_p95_min": 0.52,
+          "z_p95_median": 0.859,
+          "z_p95_max": 1.645
+        },
+        "upright": {
+          "frames": 126,
+          "z_p95_min": 1.533,
+          "z_p95_median": 1.735,
+          "z_p95_max": 1.757
+        }
+      },
+      "z_band_consistent": true,
+      "meta_sha256": "fc7d7b8ab846535a365fed7ea42a5ee2e4d046aeddf9b4bf24a68082ab85ecb8",
+      "points_sha256": "0ab78fc664a6a8a8470b25f0c6b226d230272b8a459d2ee9327139f271b9003e",
+      "label_sha256": "26c5ba77697b81e1df3f838cde02147f52ff8b45e58d232953a11293e6aa9bf7",
+      "cache_sha256": "246d187eb0d0e5ad4fd516d27362c17d032afebb269c826bf20e5f7364edd0b4"
+    },
+    {
+      "sid": "cap_20261013_082717",
+      "meta_name": "受控躺下_侧向",
+      "hr09_category": "lying",
+      "evidence_source": "meta_name_and_lidar_visual",
+      "subject_group": "oct13_actor",
+      "frames": 327,
+      "non_none_declared": 327,
+      "non_none_roi_valid": 327,
+      "causal_obs_frames": 292,
+      "causal_rule_susp_frames": 111,
+      "z_band_by_fine_posture": {
+        "lying_controlled": {
+          "frames": 75,
+          "z_p95_min": 0.455,
+          "z_p95_median": 0.46,
+          "z_p95_max": 0.522
+        },
+        "sit_squat_bend": {
+          "frames": 77,
+          "z_p95_min": 0.482,
+          "z_p95_median": 0.854,
+          "z_p95_max": 1.661
+        },
+        "upright": {
+          "frames": 175,
+          "z_p95_min": 1.458,
+          "z_p95_median": 1.785,
+          "z_p95_max": 1.795
+        }
+      },
+      "z_band_consistent": true,
+      "meta_sha256": "e673dd5db987147b889693c78c122633471c2093343071e93e9e3e93f5df56f2",
+      "points_sha256": "b1dea891835041c4b8f4bb6f969c937fb6f36e9cd0d6f78e8d36a0c25899dabc",
+      "label_sha256": "e7c931afad7883e963fbc2a11c3230c284d24e1164d9397f688bf15d61eb6978",
+      "cache_sha256": "d656f51b635b1006d829a296dae263b726f6ffd4187eff6692b14aef702aa31d"
+    },
+    {
+      "sid": "cap_20261013_082829",
+      "meta_name": "初始躺地_仰卧",
+      "hr09_category": "lying",
+      "evidence_source": "meta_name_and_lidar_visual",
+      "subject_group": "oct13_actor",
+      "frames": 183,
+      "non_none_declared": 183,
+      "non_none_roi_valid": 183,
+      "causal_obs_frames": 82,
+      "causal_rule_susp_frames": 0,
+      "z_band_by_fine_posture": {
+        "lying_controlled": {
+          "frames": 59,
+          "z_p95_min": 0.421,
+          "z_p95_median": 0.434,
+          "z_p95_max": 0.471
+        },
+        "sit_squat_bend": {
+          "frames": 40,
+          "z_p95_min": 0.491,
+          "z_p95_median": 0.791,
+          "z_p95_max": 1.427
+        },
+        "upright": {
+          "frames": 84,
+          "z_p95_min": 1.576,
+          "z_p95_median": 1.737,
+          "z_p95_max": 1.746
+        }
+      },
+      "z_band_consistent": true,
+      "meta_sha256": "7c80c49add63f1b730099241dddbd0621024080dc056d4761bae0f09b7d619b3",
+      "points_sha256": "76999214a44e82270f3922c402e4d45b9a936be66c32a0dab7175c8ad0f529c1",
+      "label_sha256": "dae102e357a0cd5f9e0b9f95215a17a3e4b7befb94a78059dfbbb4de2082bfa6",
+      "cache_sha256": "85892122eadb1069efd5f7f6b798762e3f34d0fc3d7a0cb8dc42f7afa36ca6b6"
+    },
+    {
+      "sid": "cap_20261013_082906",
+      "meta_name": "初始躺地_侧卧",
+      "hr09_category": "lying",
+      "evidence_source": "meta_name_and_lidar_visual",
+      "subject_group": "oct13_actor",
+      "frames": 175,
+      "non_none_declared": 175,
+      "non_none_roi_valid": 175,
+      "causal_obs_frames": 67,
+      "causal_rule_susp_frames": 0,
+      "z_band_by_fine_posture": {
+        "lying_controlled": {
+          "frames": 65,
+          "z_p95_min": 0.444,
+          "z_p95_median": 0.466,
+          "z_p95_max": 0.479
+        },
+        "sit_squat_bend": {
+          "frames": 40,
+          "z_p95_min": 0.492,
+          "z_p95_median": 0.793,
+          "z_p95_max": 1.354
+        },
+        "upright": {
+          "frames": 70,
+          "z_p95_min": 1.519,
+          "z_p95_median": 1.801,
+          "z_p95_max": 1.817
+        }
+      },
+      "z_band_consistent": true,
+      "meta_sha256": "4fb38e5897fe79bccedaa744fe176914da017314a5022e043c1abf730484a218",
+      "points_sha256": "0c98328a526c2392b365e3b922fbd95096a04edc22e2b90433524010165d83e4",
+      "label_sha256": "3658949516cdee6490e2a2bfb2093e9ff32ffd0ff13d95d8532a8bf429e8908d",
+      "cache_sha256": "805344ec1b1190b88b2b52746410666f24e26f87781c7b183662fd37f4ef7383"
+    },
+    {
+      "sid": "cap_20261013_083044",
+      "meta_name": "坐下起身_正面",
+      "hr09_category": "sit",
+      "evidence_source": "meta_name_and_lidar_visual",
+      "subject_group": "oct13_actor",
+      "frames": 251,
+      "non_none_declared": 251,
+      "non_none_roi_valid": 251,
+      "causal_obs_frames": 84,
+      "causal_rule_susp_frames": 0,
+      "z_band_by_fine_posture": {
+        "sit_squat_bend": {
+          "frames": 96,
+          "z_p95_min": 0.941,
+          "z_p95_median": 1.317,
+          "z_p95_max": 1.608
+        },
+        "upright": {
+          "frames": 155,
+          "z_p95_min": 1.561,
+          "z_p95_median": 1.771,
+          "z_p95_max": 1.794
+        }
+      },
+      "z_band_consistent": true,
+      "meta_sha256": "fa8ddde25ca283dd19791e072d90c554c3f0a169593b8e7f98f86b8f179d9eb3",
+      "points_sha256": "a4f986afa3c8a6c5c9d4cc9ebc4798ec20d1a37aa8adf47ef71fd1e7aea3a559",
+      "label_sha256": "64c43c57bd9003ad61796bcbeae5100784112710d3c9b86c45c92383d56f0302",
+      "cache_sha256": "6010ffc106c464fac63b1f2971b2d157cb9a13ce3ad62019dc0be571e7695c78"
+    },
+    {
+      "sid": "cap_20261013_083120",
+      "meta_name": "坐下起身_侧面",
+      "hr09_category": "sit",
+      "evidence_source": "meta_name_and_lidar_visual",
+      "subject_group": "oct13_actor",
+      "frames": 247,
+      "non_none_declared": 247,
+      "non_none_roi_valid": 247,
+      "causal_obs_frames": 166,
+      "causal_rule_susp_frames": 0,
+      "z_band_by_fine_posture": {
+        "sit_squat_bend": {
+          "frames": 105,
+          "z_p95_min": 1.389,
+          "z_p95_median": 1.458,
+          "z_p95_max": 1.714
+        },
+        "upright": {
+          "frames": 142,
+          "z_p95_min": 1.626,
+          "z_p95_median": 1.803,
+          "z_p95_max": 1.828
+        }
+      },
+      "z_band_consistent": true,
+      "meta_sha256": "063d6bfe6ba2e23801bbaa3740790fb994e02f5c97ab9cac5c9ca687f321ce1c",
+      "points_sha256": "a1698c1ed7ec1331c08d10a30828d92f782f1f5981abf1dddfc30c71a95274cf",
+      "label_sha256": "574936e90f4b5aee1e0a58d70831b7dfb599876940b8e8cc944c5d99bb9d61be",
+      "cache_sha256": "59f6078f6ad531604e099b0b26ceb4e2a1b2d976a115ee06a311584c993e1697"
+    },
+    {
+      "sid": "cap_20261013_083218",
+      "meta_name": "蹲下起身_正面",
+      "hr09_category": "squat",
+      "evidence_source": "meta_name_and_lidar_visual",
+      "subject_group": "oct13_actor",
+      "frames": 231,
+      "non_none_declared": 231,
+      "non_none_roi_valid": 231,
+      "causal_obs_frames": 71,
+      "causal_rule_susp_frames": 0,
+      "z_band_by_fine_posture": {
+        "sit_squat_bend": {
+          "frames": 96,
+          "z_p95_min": 1.093,
+          "z_p95_median": 1.161,
+          "z_p95_max": 1.702
+        },
+        "upright": {
+          "frames": 135,
+          "z_p95_min": 1.555,
+          "z_p95_median": 1.791,
+          "z_p95_max": 1.796
+        }
+      },
+      "z_band_consistent": true,
+      "meta_sha256": "ba0b79694e5dba82817244a90640c7272682f6c980c1f526ae34ddd338dec4c8",
+      "points_sha256": "a720479d5468ad3513d6db251b45dafcbb939b97a0667d682116a6267121bf0d",
+      "label_sha256": "c92a0defa37e41500d0181a4380cdc4eda1ce5154f947f34f796d11597c8023b",
+      "cache_sha256": "f81971de28cd230aa5dad07352c4744f823fcd4362853b54266490e4b44e26bd"
+    },
+    {
+      "sid": "cap_20261013_083254",
+      "meta_name": "蹲下起身_侧面",
+      "hr09_category": "squat",
+      "evidence_source": "meta_name_and_lidar_visual",
+      "subject_group": "oct13_actor",
+      "frames": 225,
+      "non_none_declared": 225,
+      "non_none_roi_valid": 225,
+      "causal_obs_frames": 170,
+      "causal_rule_susp_frames": 0,
+      "z_band_by_fine_posture": {
+        "sit_squat_bend": {
+          "frames": 107,
+          "z_p95_min": 1.221,
+          "z_p95_median": 1.234,
+          "z_p95_max": 1.706
+        },
+        "upright": {
+          "frames": 118,
+          "z_p95_min": 1.682,
+          "z_p95_median": 1.812,
+          "z_p95_max": 1.821
+        }
+      },
+      "z_band_consistent": true,
+      "meta_sha256": "34a9487764b8b445589e5aaef3ffdaa24d3c1626e08f362be2aa0f7dee632c05",
+      "points_sha256": "0e957f8b3a1954135de680e6186059ca722a759c29ec6c631fc5b6d3c929fb79",
+      "label_sha256": "56f4dc1a19abe1754ea870c643c48a24b6249c26566739d65dd549cde835cc11",
+      "cache_sha256": "84ee0c883848f0a53b9b2e6304f63477e85ddc8426ab49ff3ff77018f6ad6324"
+    },
+    {
+      "sid": "cap_20261015_224823",
+      "meta_name": "",
+      "hr09_category": "none",
+      "evidence_source": "camera_mjpeg_and_lidar_visual",
+      "subject_group": "empty_scene",
+      "frames": 48,
+      "non_none_declared": 0,
+      "non_none_roi_valid": 0,
+      "causal_obs_frames": 0,
+      "causal_rule_susp_frames": 0,
+      "z_band_by_fine_posture": {},
+      "z_band_consistent": true,
+      "meta_sha256": "c81864d26fe679a054fddfae9c0395f6644d1dea49e2755fdb9703dbc5d4370f",
+      "points_sha256": "fc873f4f2beb585043f76dd34da96c6fe31100362e5ff36c61dfebaa63c121a1",
+      "label_sha256": "c07275cf444e56b0d51cc5e90e35a36371c8588b992e7cc8e5056f7d821198ff",
+      "cache_sha256": "66b7f55856b0bd02bfe311eb39a93f8376a96704437c5654ac2cb1f0159eb637"
+    },
+    {
+      "sid": "cap_20261017_113516",
+      "meta_name": "",
+      "hr09_category": "walk",
+      "evidence_source": "lidar_visual_only",
+      "subject_group": "oct17_actor",
+      "frames": 780,
+      "non_none_declared": 376,
+      "non_none_roi_valid": 376,
+      "causal_obs_frames": 363,
+      "causal_rule_susp_frames": 0,
+      "z_band_by_fine_posture": {
+        "sit_squat_bend": {
+          "frames": 64,
+          "z_p95_min": 0.556,
+          "z_p95_median": 0.74,
+          "z_p95_max": 1.558
+        },
+        "upright": {
+          "frames": 312,
+          "z_p95_min": 0.58,
+          "z_p95_median": 1.726,
+          "z_p95_max": 2.025
+        }
+      },
+      "z_band_consistent": true,
+      "meta_sha256": "eeb336b895e2a147a09f23f9d69cdecb9490e020c2d91467e2ab5a84bd082ad4",
+      "points_sha256": "254c481fb4faad01f6d30d4630b471dcbc74a25985caba0949ea6d40705f84f1",
+      "label_sha256": "13d9701a20783d53e807af5ce4196962fc69d37044c4e5b45514c3b2a270f109",
+      "cache_sha256": "702b0e53d67098e4d7c3215e78b8934538be492714d0605cfea186da45746ec0"
+    },
+    {
+      "sid": "cap_20261018_110029",
+      "meta_name": "",
+      "hr09_category": "stand_walk",
+      "evidence_source": "lidar_visual_only",
+      "subject_group": "oct18_actor",
+      "frames": 386,
+      "non_none_declared": 268,
+      "non_none_roi_valid": 268,
+      "causal_obs_frames": 263,
+      "causal_rule_susp_frames": 0,
+      "z_band_by_fine_posture": {
+        "upright": {
+          "frames": 268,
+          "z_p95_min": 0.511,
+          "z_p95_median": 1.849,
+          "z_p95_max": 2.017
+        }
+      },
+      "z_band_consistent": true,
+      "meta_sha256": "63a94ef3933275caa3544832fd3baa88dad835972baa90ce5ccb2d959aa20358",
+      "points_sha256": "4da1e1ecd6017929042a9951f3b69abedcbb1dfd197042d916f779c67f5929a5",
+      "label_sha256": "0e247319e1dcb3f5aea2911c3f0b8fc79ace3fd15fde6872bf4a916ea6b80a3b",
+      "cache_sha256": "201c1a5985fed10d93be4edcf96b7d24d5f96dcc2411e92e3a1d80d362916248"
+    },
+    {
+      "sid": "cap_20261023_221125",
+      "meta_name": "",
+      "hr09_category": "lying",
+      "evidence_source": "camera_mjpeg_and_lidar_visual",
+      "subject_group": "cam_actor_B",
+      "frames": 126,
+      "non_none_declared": 117,
+      "non_none_roi_valid": 117,
+      "causal_obs_frames": 102,
+      "causal_rule_susp_frames": 0,
+      "z_band_by_fine_posture": {
+        "lying_controlled": {
+          "frames": 25,
+          "z_p95_min": 0.399,
+          "z_p95_median": 0.58,
+          "z_p95_max": 0.719
+        },
+        "sit_squat_bend": {
+          "frames": 25,
+          "z_p95_min": 0.595,
+          "z_p95_median": 0.787,
+          "z_p95_max": 1.486
+        },
+        "upright": {
+          "frames": 67,
+          "z_p95_min": 0.391,
+          "z_p95_median": 1.637,
+          "z_p95_max": 1.802
+        }
+      },
+      "z_band_consistent": true,
+      "meta_sha256": "05c8f99a99a91f8735f30522ce580fffb876d38ea5653015ad6be8e4e04973b8",
+      "points_sha256": "53350462340d7126f72ca9a3847f295d9c62765a2ea3e36d6f2a3a4b62ce530f",
+      "label_sha256": "738d5a42b72caddb89fe741ebade2ab1e3ae66270335c02d1034c3c17dbd5802",
+      "cache_sha256": "dbe1dc7758535595bca4322cf565c06edd2efa24317e030e207eceb3d7bde219"
+    },
+    {
+      "sid": "cap_20261028_houdao",
+      "meta_name": "",
+      "hr09_category": "fall",
+      "evidence_source": "camera_mjpeg_and_lidar_visual",
+      "subject_group": "cam_actor_A",
+      "frames": 169,
+      "non_none_declared": 152,
+      "non_none_roi_valid": 152,
+      "causal_obs_frames": 146,
+      "causal_rule_susp_frames": 63,
+      "z_band_by_fine_posture": {
+        "fall_descent": {
+          "frames": 15,
+          "z_p95_min": 0.34,
+          "z_p95_median": 0.851,
+          "z_p95_max": 1.463
+        },
+        "fall_floor": {
+          "frames": 49,
+          "z_p95_min": 0.271,
+          "z_p95_median": 0.277,
+          "z_p95_max": 0.55
+        },
+        "sit_squat_bend": {
+          "frames": 23,
+          "z_p95_min": 0.408,
+          "z_p95_median": 0.904,
+          "z_p95_max": 1.616
+        },
+        "upright": {
+          "frames": 65,
+          "z_p95_min": 0.775,
+          "z_p95_median": 1.589,
+          "z_p95_max": 1.643
+        }
+      },
+      "z_band_consistent": true,
+      "meta_sha256": "b3ae21f814fddd01711cd5a71f706bd2eb69f1d0838561544aeb40f742912698",
+      "points_sha256": "b5589a7d3ea2389e779b5ffd1d45d33e6b0de064e4f259367681c97a842dae0f",
+      "label_sha256": "2bf7041ee4b6b31edf25136e50e0d7c54a0dc312726a51e0ba6c0eadae55478e",
+      "cache_sha256": "5ec5b0132ffe8e751dbc790d86d9f5138b4387827eab28a2c92332b7a079c2a8"
+    },
+    {
+      "sid": "cap_20261028_huanmandiedao",
+      "meta_name": "",
+      "hr09_category": "fall",
+      "evidence_source": "camera_mjpeg_and_lidar_visual",
+      "subject_group": "cam_actor_A",
+      "frames": 230,
+      "non_none_declared": 210,
+      "non_none_roi_valid": 210,
+      "causal_obs_frames": 201,
+      "causal_rule_susp_frames": 88,
+      "z_band_by_fine_posture": {
+        "fall_descent": {
+          "frames": 23,
+          "z_p95_min": 0.374,
+          "z_p95_median": 0.805,
+          "z_p95_max": 1.403
+        },
+        "fall_floor": {
+          "frames": 63,
+          "z_p95_min": 0.354,
+          "z_p95_median": 0.426,
+          "z_p95_max": 0.507
+        },
+        "sit_squat_bend": {
+          "frames": 29,
+          "z_p95_min": 0.453,
+          "z_p95_median": 0.793,
+          "z_p95_max": 1.562
+        },
+        "upright": {
+          "frames": 95,
+          "z_p95_min": 0.62,
+          "z_p95_median": 1.772,
+          "z_p95_max": 1.801
+        }
+      },
+      "z_band_consistent": true,
+      "meta_sha256": "2609014c1db0b3d32dd94d9d6b49a2a1e7d06ade34fb8c57ef74d1aca72a55d6",
+      "points_sha256": "bd24ab950401a90f4c766aacfd3b22961a37741ded8917704f2fcbdb1aa64aba",
+      "label_sha256": "40cfe2b4a4ef133432b0d475c31969d630ac733780231b6d5dc7667bd6e0541e",
+      "cache_sha256": "95932ff04523590518abbeeb921742accf0b2d9af48f7180e0abfbdae96d2278"
+    },
+    {
+      "sid": "cap_20261028_jixiedaiwanyao",
+      "meta_name": "",
+      "hr09_category": "squat",
+      "evidence_source": "camera_mjpeg_and_lidar_visual",
+      "subject_group": "cam_actor_A",
+      "frames": 265,
+      "non_none_declared": 236,
+      "non_none_roi_valid": 236,
+      "causal_obs_frames": 221,
+      "causal_rule_susp_frames": 0,
+      "z_band_by_fine_posture": {
+        "sit_squat_bend": {
+          "frames": 104,
+          "z_p95_min": 0.835,
+          "z_p95_median": 0.938,
+          "z_p95_max": 1.663
+        },
+        "upright": {
+          "frames": 132,
+          "z_p95_min": 0.645,
+          "z_p95_median": 1.692,
+          "z_p95_max": 1.778
+        }
+      },
+      "z_band_consistent": true,
+      "meta_sha256": "68c84990801257d22fa65532243b0b37c166e98aba4ae2dd939e066598ed8d8f",
+      "points_sha256": "5c8c99b96595200cda00da4bf193dc1513c88e7b8bb3ecd9be7039c285b04912",
+      "label_sha256": "089376efd0e146a3906740775856fa3ebbbb25b16e051d72197bb9d0816ea648",
+      "cache_sha256": "51b01584e294cdb3d788f7dee6c69cc80f931b310ae0c0116f7ae525b178bcb1"
+    },
+    {
+      "sid": "cap_20261028_qiandao",
+      "meta_name": "",
+      "hr09_category": "fall",
+      "evidence_source": "camera_mjpeg_and_lidar_visual",
+      "subject_group": "cam_actor_A",
+      "frames": 241,
+      "non_none_declared": 241,
+      "non_none_roi_valid": 241,
+      "causal_obs_frames": 142,
+      "causal_rule_susp_frames": 54,
+      "z_band_by_fine_posture": {
+        "fall_descent": {
+          "frames": 15,
+          "z_p95_min": 0.368,
+          "z_p95_median": 0.683,
+          "z_p95_max": 1.5
+        },
+        "fall_floor": {
+          "frames": 36,
+          "z_p95_min": 0.308,
+          "z_p95_median": 0.319,
+          "z_p95_max": 0.573
+        },
+        "sit_squat_bend": {
+          "frames": 30,
+          "z_p95_min": 0.575,
+          "z_p95_median": 0.701,
+          "z_p95_max": 1.168
+        },
+        "upright": {
+          "frames": 160,
+          "z_p95_min": 0.724,
+          "z_p95_median": 1.053,
+          "z_p95_max": 1.747
+        }
+      },
+      "z_band_consistent": true,
+      "meta_sha256": "8fa859f127f9dcf17c8b3c8fe45f3fa9760e830f795882a8d006bfe98e82eca7",
+      "points_sha256": "f29c57bfdb6245d7736b1c0f64ce8877255df8ea64812109afa1c71c7a678fed",
+      "label_sha256": "55e4f315ebdf7c2754e2d25cad2b81c5e2f2959e7f1631d6310b255dc1bec8bd",
+      "cache_sha256": "99136b8cee2768e90eccf4605ffc472217cd9495a96e73d35aa296cec2db9040"
+    },
+    {
+      "sid": "cap_20261017_141348",
+      "meta_name": "holdout_no_meta_reconstructed",
+      "hr09_category": "none",
+      "evidence_source": "lidar_visual_only_no_meta",
+      "subject_group": "empty_scene",
+      "frames": 569,
+      "non_none_declared": 0,
+      "non_none_roi_valid": 0,
+      "causal_obs_frames": 0,
+      "causal_rule_susp_frames": 0,
+      "z_band_by_fine_posture": {},
+      "z_band_consistent": true,
+      "meta_sha256": null,
+      "points_sha256": "e4964e99864cffab1940809fb99aa61fd0a41e3cd9f278b4b77766c9f6de30dd",
+      "label_sha256": "4e28d64c3fb6000f5d65a742ca70c4d6eb2229c453c61b93068652b150a3aa3b",
+      "cache_sha256": "613f2347b8485ca9e70fa8e95daae50fe211f756879de33165a3e0543cffef64"
+    }
+  ]
+}
