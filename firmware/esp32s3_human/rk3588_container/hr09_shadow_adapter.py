@@ -110,7 +110,7 @@ class HR09ShadowSidecar:
                 self._pipeline.reset()
             self._last_ms = 0.0
 
-    def annotate_tracks(self, tracks, stamp_s, calibration_sha="default"):
+    def annotate_tracks(self, tracks, stamp_s, calibration_sha="default", *, decoded_voxels=None):
         """Annotate locked track dicts in-place with shadow posture & temporal fall probabilities."""
         with self._lock:
             if not (self._available and self._enabled and self._pipeline is not None):
@@ -118,19 +118,28 @@ class HR09ShadowSidecar:
                 return self._status_locked()
             t0 = time.perf_counter()
             for tr in tracks:
-                b64 = tr.get("voxels_ijk_b64")
-                vcnt = int(tr.get("voxel_count", 0) or 0)
-                if not b64 or vcnt < 10:
+                tid = tr.get("id")
+                tid_key = str(tid)
+                xyz = decoded_voxels.get(tid_key) if decoded_voxels is not None else None
+                if xyz is None:
+                    b64 = tr.get("voxels_ijk_b64")
+                    vcnt = int(tr.get("voxel_count", 0) or 0)
+                    if not b64 or vcnt < 10:
+                        continue
+                    try:
+                        raw = base64.b64decode(b64)
+                        if len(raw) < 60:
+                            continue
+                        ijk = np.frombuffer(raw, dtype="<i2").reshape(-1, 3)
+                        vs = float(tr.get("voxel_size_m", 0.05) or 0.05)
+                        xyz = (ijk.astype(np.float32) + np.float32(0.5)) * np.float32(vs)
+                    except Exception:
+                        continue
+                if len(xyz) < 10:
                     continue
                 try:
-                    raw = base64.b64decode(b64)
-                    if len(raw) < 60:
-                        continue
-                    ijk = np.frombuffer(raw, dtype="<i2").reshape(-1, 3)
-                    vs = float(tr.get("voxel_size_m", 0.05) or 0.05)
-                    xyz = (ijk.astype(np.float32) + 0.5) * vs
                     out = self._pipeline.step_track(
-                        tr.get("id"),
+                        tid,
                         xyz,
                         float(stamp_s),
                         calibration_sha=str(calibration_sha or "default"),
@@ -142,6 +151,12 @@ class HR09ShadowSidecar:
                     tr["fall_event_prob"] = out.get("fall_event_prob")
                     tr["fall_candidate_state"] = out.get("fall_candidate_state")
                     tr["hr09_event_id"] = out.get("event_id")
+                    tr["hr09_posture_label"] = out.get("semantic_label")
+                    tr["hr09_posture_confidence"] = out.get("semantic_confidence")
+                    tr["hr09_posture_probs"] = out.get("posture_probs")
+                    tr["hr09_fall_event_prob"] = out.get("fall_event_prob")
+                    tr["hr09_fall_candidate_state"] = out.get("fall_candidate_state")
+                    tr["semantic_source"] = "hr09"
                 except Exception:
                     # Shadow inference failure must never affect primary C++17 tracking output
                     continue

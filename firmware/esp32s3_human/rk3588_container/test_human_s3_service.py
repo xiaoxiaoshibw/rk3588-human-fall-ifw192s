@@ -408,11 +408,51 @@ class TestRK3588HumanS3Container(unittest.TestCase):
                 self.assertTrue(rb["ok"])
                 self.assertGreater(rb["map_version"], ver)
 
-                # Offline Three.js & OrbitControls & 3D frontend served locally (zero CDN)
-                for asset in ("three.min.js", "OrbitControls.js", "human_s3_ui.css", "human_s3_lib.js", "human_s3_3d.js"):
+                # Offline Three.js & OrbitControls & modular 3D frontend served locally (zero CDN)
+                for asset in (
+                    "three.min.js",
+                    "OrbitControls.js",
+                    "human_s3_ui.css",
+                    "human_s3_lib.js",
+                    "human_s3_scene.js",
+                    "human_s3_charts.js",
+                    "human_s3_3d.js",
+                ):
                     with urlopen("http://127.0.0.1:{}/vendor/{}".format(port, asset), timeout=2) as resp:
                         self.assertEqual(resp.status, 200)
                         self.assertGreater(len(resp.read()), 1000)
+
+                # GET /api/architecture live 7-node DAG descriptor & strict contracts
+                with urlopen("http://127.0.0.1:{}/api/architecture".format(port), timeout=2) as resp:
+                    arch = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(arch["ok"])
+                self.assertEqual(arch["frame_budget_ms"], 100.0)
+                node_ids = [n["id"] for n in arch["nodes"]]
+                for req_id in ("ingest_grid", "cpp17_tracker", "ground_env", "preview_2d", "hr09_shadow", "hr10_shadow", "rgb_reference"):
+                    self.assertIn(req_id, node_ids)
+                self.assertFalse(arch["contracts"]["confirmed_enabled"])
+                self.assertEqual(arch["contracts"]["semantic_truth"], "UNKNOWN")
+                self.assertFalse(arch["contracts"]["camera_enters_algorithm"])
+
+                # POST /api/semantic/source valid & invalid
+                req_sem = Request(
+                    "http://127.0.0.1:{}/api/semantic/source".format(port),
+                    data=b'{"source":"hr10"}',
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urlopen(req_sem, timeout=2) as resp:
+                    sem_res = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(sem_res["ok"])
+                self.assertEqual(sem_res["source"], "hr10")
+                with self.assertRaises(HTTPError) as bad_sem:
+                    urlopen(Request(
+                        "http://127.0.0.1:{}/api/semantic/source".format(port),
+                        data=b'{"source":"bogus"}',
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    ), timeout=2)
+                self.assertEqual(bad_sem.exception.code, 400)
 
                 # Path traversal must be rejected
                 with self.assertRaises(HTTPError) as ctx:
@@ -577,6 +617,7 @@ class TestRK3588HumanS3Container(unittest.TestCase):
                     saw_suspected = True
                 if fidx == 70:
                     self.assertIn("preview_2d", fr)
+                    self.assertEqual([t["id"] for t in fr["tracks"]], [1, 2, 3, 4, 5, 6])
             self.assertEqual(refiner.stage, STAGE_REFINED_PLANE)
             self.assertGreaterEqual(max_locked, 6)
             self.assertTrue(saw_suspected, "Expected at least 1 FALL_SUSPECTED in 6-person crowd showcase")
@@ -767,11 +808,12 @@ class TestRK3588HumanS3Container(unittest.TestCase):
                     ), timeout=3)
                 self.assertEqual(bad_sw.exception.code, 400)
 
-                # 3. POST /api/playback (pause / seek / step / speed / resume)
+                # 3. POST /api/playback (pause / seek / step / step_back / speed / resume)
                 for body in (
                     b'{"action":"pause"}',
                     b'{"action":"seek","frame_idx":35}',
                     b'{"action":"step"}',
+                    b'{"action":"step_back"}',
                     b'{"action":"speed","speed":2.0}',
                     b'{"action":"resume"}',
                 ):
@@ -784,6 +826,20 @@ class TestRK3588HumanS3Container(unittest.TestCase):
                     with urlopen(req_pb, timeout=3) as resp:
                         pb_res = json.loads(resp.read().decode("utf-8"))
                     self.assertTrue(pb_res["ok"])
+
+                # 3b. BoundedReplayCache direct contract test (LRU cap + source isolation + deep copy)
+                from showcase_controller import BoundedReplayCache
+                rc = BoundedReplayCache(max_frames=16)
+                for fi in range(25):
+                    rc.put("demo6", fi, {"seq": fi, "tracks": [{"id": 1, "fall_state": "UPRIGHT"}]})
+                self.assertEqual(rc.summary()["cached_frames"], 16)
+                self.assertIsNone(rc.get("demo6", 0))
+                hit = rc.get("demo6", 20)
+                self.assertIsNotNone(hit)
+                self.assertEqual(hit["seq"], 20)
+                hit["tracks"][0]["fall_state"] = "MUTATED"
+                self.assertEqual(rc.get("demo6", 20)["tracks"][0]["fall_state"], "UPRIGHT")
+                self.assertIsNone(rc.get("other_source", 20))
 
                 # 4. GET /api/diagnostics & POST /api/hr10/toggle
                 with urlopen("http://127.0.0.1:{}/api/diagnostics".format(port), timeout=3) as resp:

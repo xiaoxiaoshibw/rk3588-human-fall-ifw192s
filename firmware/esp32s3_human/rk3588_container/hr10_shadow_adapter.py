@@ -150,7 +150,15 @@ class HR10ShadowSidecar:
             self._last_ms = 0.0
             self._last_skeleton_count = 0
 
-    def annotate_tracks(self, tracks, stamp_s, *, fill_shared_semantic=False, fast_forward=False):
+    def annotate_tracks(
+        self,
+        tracks,
+        stamp_s,
+        *,
+        fill_shared_semantic=False,
+        fast_forward=False,
+        decoded_voxels=None,
+    ):
         """Annotate locked track dicts in-place with SKEL15 3D skeleton & shadow action outputs.
 
         Never modifies primary C++17 tracking fields (id, fall_state, fall_reason, bbox,
@@ -170,17 +178,24 @@ class HR10ShadowSidecar:
 
             for tr in tracks:
                 tid = str(tr.get("id"))
-                b64 = tr.get("voxels_ijk_b64")
-                vcnt = int(tr.get("voxel_count", 0) or 0)
-                if not b64 or vcnt < 10:
+                xyz = decoded_voxels.get(tid) if decoded_voxels is not None else None
+                if xyz is None:
+                    b64 = tr.get("voxels_ijk_b64")
+                    vcnt = int(tr.get("voxel_count", 0) or 0)
+                    if not b64 or vcnt < 10:
+                        continue
+                    try:
+                        raw = base64.b64decode(b64)
+                        if len(raw) < 60:
+                            continue
+                        ijk = np.frombuffer(raw, dtype="<i2").reshape(-1, 3)
+                        vs = float(tr.get("voxel_size_m", 0.05) or 0.05)
+                        xyz = (ijk.astype(np.float32) + np.float32(0.5)) * np.float32(vs)
+                    except Exception:
+                        continue
+                if len(xyz) < 10:
                     continue
                 try:
-                    raw = base64.b64decode(b64)
-                    if len(raw) < 60:
-                        continue
-                    ijk = np.frombuffer(raw, dtype="<i2").reshape(-1, 3)
-                    vs = float(tr.get("voxel_size_m", 0.05) or 0.05)
-                    xyz = (ijk.astype(np.float32) + np.float32(0.5)) * np.float32(vs)
                     out = self._pipeline.step_track(
                         tid,
                         xyz,
@@ -188,6 +203,8 @@ class HR10ShadowSidecar:
                         observed=True,
                         voxel_size_m=None,
                         run_classifiers=not fast_forward,
+                        box_rc=tr.get("box"),
+                        enable_fov_exit_guard=True,
                     )
                     if out is None:
                         continue
@@ -227,6 +244,7 @@ class HR10ShadowSidecar:
                     tr["hr10_action9_label"] = out.get("action9_label")
                     tr["hr10_fall_event_prob"] = out.get("fall_event_prob")
                     tr["hr10_fall_candidate_state"] = out.get("fall_candidate_state")
+                    tr["hr10_fov_edge_truncated"] = bool(out.get("fov_edge_truncated", False))
 
                     if fill_shared_semantic or not tr.get("semantic_label"):
                         tr["semantic_label"] = out.get("semantic_label")

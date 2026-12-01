@@ -83,6 +83,19 @@ def _sigmoid(x):
     return np.where(x >= 0.0, 1.0 / (1.0 + exp), exp / (1.0 + exp))
 
 
+_Z_BIN_EDGES = np.array([-1.0, 0.3, 0.6, 0.9, 1.2, 1.5, 1.8, 2.2, 2.6, 1e9], dtype=np.float64)
+
+
+def _sorted_pct(s_arr, p):
+    """Exact linear-interpolation percentile on a pre-sorted 1D float64 array."""
+    n = s_arr.shape[0]
+    pos = (p * 0.01) * (n - 1)
+    lo = int(pos)
+    hi = lo + 1 if lo + 1 < n else lo
+    frac = pos - lo
+    return float(s_arr[lo] + frac * (s_arr[hi] - s_arr[lo]))
+
+
 def extract_rf51_numpy(xyz_i):
     """Exact pure-NumPy match to pc_apps/human_ml/frame_feature.py::extract_features."""
     arr = np.asarray(xyz_i, dtype=np.float32)
@@ -93,44 +106,64 @@ def extract_rf51_numpy(xyz_i):
     if n < 10:
         return out
     xyz = arr[:, :3]
-    if arr.shape[1] >= 4:
-        i_v = arr[:, 3]
+    has_i = arr.shape[1] >= 4
+    i_v = arr[:, 3] if has_i else None
+
+    if has_i:
+        if not np.isfinite(xyz).all() or not np.isfinite(i_v).all():
+            keep = np.isfinite(xyz).all(axis=1) & np.isfinite(i_v)
+            xyz = xyz[keep]
+            i_v = i_v[keep]
+            n = int(xyz.shape[0])
+            if n < 10:
+                return out
     else:
-        i_v = np.zeros(n, dtype=np.float32)
-    if not np.isfinite(xyz).all() or not np.isfinite(i_v).all():
-        keep = np.isfinite(xyz).all(axis=1) & np.isfinite(i_v)
-        xyz = xyz[keep]
-        i_v = i_v[keep]
-        n = int(xyz.shape[0])
-        if n < 10:
-            return out
+        if not np.isfinite(xyz).all():
+            keep = np.isfinite(xyz).all(axis=1)
+            xyz = xyz[keep]
+            n = int(xyz.shape[0])
+            if n < 10:
+                return out
 
     out[0] = float(n)
     out[1] = 10.0
     out[2] = float(max(n, 2000))
-    out[3] = float(i_v.mean())
-    out[4] = float(np.log10(float(i_v.std()) + 1.0))
+    if has_i:
+        out[3] = float(i_v.mean())
+        out[4] = float(math.log10(float(i_v.std()) + 1.0))
 
-    p = [10, 50, 90]
-    x_p = np.percentile(xyz[:, 0], p)
-    y_p = np.percentile(xyz[:, 1], p)
-    z_p = np.percentile(xyz[:, 2], p)
-    out[5:8] = x_p
-    out[8:11] = y_p
-    out[11:14] = z_p
+    xyz64 = xyz.astype(np.float64)
+    xs = np.sort(xyz64[:, 0])
+    ys = np.sort(xyz64[:, 1])
+    zs = np.sort(xyz64[:, 2])
 
-    z = xyz[:, 2]
-    bins = (
-        (-1.0, 0.3), (0.3, 0.6), (0.6, 0.9), (0.9, 1.2),
-        (1.2, 1.5), (1.5, 1.8), (1.8, 2.2), (2.2, 2.6),
-        (2.6, 1e9),
-    )
-    for k, (lo, hi) in enumerate(bins):
-        out[14 + k] = float(((z >= lo) & (z < hi)).mean())
+    out[5] = _sorted_pct(xs, 10.0)
+    out[6] = _sorted_pct(xs, 50.0)
+    out[7] = _sorted_pct(xs, 90.0)
+    out[8] = _sorted_pct(ys, 10.0)
+    out[9] = _sorted_pct(ys, 50.0)
+    out[10] = _sorted_pct(ys, 90.0)
+    zp10 = _sorted_pct(zs, 10.0)
+    zp50 = _sorted_pct(zs, 50.0)
+    zp90 = _sorted_pct(zs, 90.0)
+    out[11] = zp10
+    out[12] = zp50
+    out[13] = zp90
 
-    c = xyz.mean(axis=0)
-    out[23:26] = c
-    cov = np.cov((xyz - c).T) if n > 3 else np.zeros((3, 3), dtype=np.float64)
+    inv_n = 1.0 / float(n)
+    b_idx = np.searchsorted(zs, _Z_BIN_EDGES, side="left")
+    for k in range(9):
+        out[14 + k] = float(b_idx[k + 1] - b_idx[k]) * inv_n
+
+    c64 = xyz64.mean(axis=0)
+    out[23] = float(c64[0])
+    out[24] = float(c64[1])
+    out[25] = float(c64[2])
+    if n > 3:
+        d = xyz64 - c64
+        cov = (d.T @ d) / float(n - 1)
+    else:
+        cov = np.zeros((3, 3), dtype=np.float64)
     out[26] = float(cov[0, 0])
     out[27] = float(cov[0, 1])
     out[28] = float(cov[0, 2])
@@ -141,10 +174,8 @@ def extract_rf51_numpy(xyz_i):
     ev = np.zeros(3, dtype=np.float64)
     try:
         w, V = np.linalg.eigh(cov)
-        w = np.sort(w)[::-1]
-        idx = np.argsort(-w)
-        V = V[:, idx]
-        ev = np.sort(w)[::-1]
+        # Preserve exact column ordering of pc_apps/human_ml/frame_feature.py
+        ev = w[::-1]
         out[32] = float(ev[0])
         out[33] = float(ev[1])
         out[34] = float(ev[2])
@@ -157,21 +188,23 @@ def extract_rf51_numpy(xyz_i):
     except np.linalg.LinAlgError:
         pass
 
-    out[41] = float(np.std(np.sqrt(xyz[:, 0] ** 2 + xyz[:, 1] ** 2)))
-    out[42] = float(z_p[2] - z_p[0])
+    r = np.hypot(xyz[:, 0], xyz[:, 1])
+    out[41] = float(np.std(r))
+    z_range = zp90 - zp10
+    out[42] = float(z_range)
     if out[42] > 0.01:
-        out[43] = float(np.log10(abs(float(out[42]))))
-    up = float(((z > 1.2) & (z < 2.2)).sum())
-    mid = float(((z >= 0.4) & (z < 1.2)).sum())
-    if mid > 0.0:
-        out[44] = float(up / max(mid, 1.0))
-    i_p = np.percentile(i_v, p)
-    out[45] = float(i_p[0])
-    out[46] = float(i_p[1])
-    out[47] = float(i_p[2])
-    r = np.linalg.norm(xyz[:, :2], axis=1)
-    out[48] = float((r < 3.0).mean())
-    out[49] = float(z_p[2])
+        out[43] = float(math.log10(abs(float(out[42]))))
+    up_cnt = int(b_idx[7] - int(np.searchsorted(zs, 1.2, side="right")))
+    mid_cnt = int(b_idx[4] - int(np.searchsorted(zs, 0.4, side="left")))
+    if mid_cnt > 0:
+        out[44] = float(up_cnt) / float(max(mid_cnt, 1))
+    if has_i:
+        is64 = np.sort(i_v.astype(np.float64))
+        out[45] = _sorted_pct(is64, 10.0)
+        out[46] = _sorted_pct(is64, 50.0)
+        out[47] = _sorted_pct(is64, 90.0)
+    out[48] = float(np.count_nonzero(r < 3.0)) * inv_n
+    out[49] = float(zp90)
     out[50] = float(ev[0] + ev[1] + ev[2])
     return out
 
@@ -361,15 +394,22 @@ def extract_frame_kinematics(pts_lev, prev_state=None, dt_s=None):
         return None
     xyz = p[:, :3]
     z = xyz[:, 2]
-    centroid_h = float(np.mean(z))
-    top_h = float(np.percentile(z, 95.0))
-    bot_h = float(np.percentile(z, 5.0))
-    vspan = float(np.ptp(z))
-    horiz = float(max(np.ptp(xyz[:, 0]), np.ptp(xyz[:, 1])))
-    aspect = vspan / max(horiz, 0.10)
+    n = int(xyz.shape[0])
+    zs = np.sort(z)
+    c = xyz.mean(axis=0)
+    centroid_h = float(c[2])
+    top_h = _sorted_pct(zs, 95.0)
+    bot_h = _sorted_pct(zs, 5.0)
+    vspan = float(zs[-1] - zs[0])
+    x_col = xyz[:, 0]
+    y_col = xyz[:, 1]
+    hx = float(x_col.max() - x_col.min())
+    hy = float(y_col.max() - y_col.min())
+    horiz = hx if hx >= hy else hy
+    aspect = vspan / (horiz if horiz > 0.10 else 0.10)
 
-    centred = xyz - xyz.mean(axis=0)
-    cov = (centred.T @ centred) / float(len(xyz))
+    centred = xyz - c
+    cov = (centred.T @ centred) / float(n)
     vals, vecs = np.linalg.eigh(cov)
     axis_valid = bool(vals[-1] > 1e-12 and vals[-1] >= 1.2 * max(float(vals[-2]), 1e-12))
     if axis_valid:

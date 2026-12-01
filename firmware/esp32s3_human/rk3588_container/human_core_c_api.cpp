@@ -699,11 +699,15 @@ HUMAN_API uint32_t human_tracker_extract_static_points(void* raw_handle,
 namespace {
 
 struct NativeGridHandle {
+    static constexpr int32_t kCoarseBins = 512;
+
     int32_t lookup_low = 0;
     int32_t lookup_w = 0;
     double tolerance_deg = 0.02;
     float tan_tol_safe32 = 0.0f;
     std::vector<int32_t> lookup;
+    // L2-cache-resident (192 * 512 * 2 B = 196 KB) diamond-angle LUT: s = y / (|x| + |y|) -> col hint
+    std::vector<int16_t> coarse_lut;
     std::vector<float> cos_az32;
     std::vector<float> sin_az32;
     std::vector<float> cos_el32;
@@ -725,6 +729,32 @@ struct GridEncodeStatsC {
     uint32_t unknown_direction_points;
     uint32_t duplicate_points;
 };
+
+inline bool test_grid_cell_fast(int32_t cand,
+                                float x,
+                                float y,
+                                float z,
+                                const float* cos_az32,
+                                const float* sin_az32,
+                                const float* cos_el32,
+                                const float* sin_el32,
+                                float tan_safe) {
+    const float caz = cos_az32[cand];
+    const float saz = sin_az32[cand];
+    const float dot_az = x * caz + y * saz;
+    if (!(dot_az > 0.0f)) return false;
+    const float cross_az = std::fabs(y * caz - x * saz);
+    if (cross_az > dot_az * tan_safe) return false;
+
+    // Only compute xy sqrt AFTER azimuth matches (avoids sqrt on misses)
+    const float xy = std::sqrt(x * x + y * y);
+    const float cel = cos_el32[cand];
+    const float sel = sin_el32[cand];
+    const float dot_el = xy * cel + z * sel;
+    if (!(dot_el > 0.0f)) return false;
+    const float cross_el = std::fabs(z * cel - xy * sel);
+    return cross_el <= dot_el * tan_safe;
+}
 
 }  // namespace
 
@@ -765,6 +795,27 @@ HUMAN_API void* human_grid_create(const int32_t* lookup,
         g->cell_out_idx.assign(human_s3::kCells, 0u);
         g->cell_best_r2.assign(human_s3::kCells, 0.0f);
         g->cur_gen = 1u;
+
+        // Build L2-cache-resident (192 x 512) diamond-angle LUT for zero-atan2 fast lookup
+        constexpr int32_t kBins = NativeGridHandle::kCoarseBins;
+        g->coarse_lut.assign(static_cast<size_t>(human_s3::kHeight) * static_cast<size_t>(kBins), -1);
+        for (int32_t r = 0; r < human_s3::kHeight; ++r) {
+            int16_t* row_lut = g->coarse_lut.data() + static_cast<size_t>(r) * static_cast<size_t>(kBins);
+            for (int32_t col = 0; col < human_s3::kWidth; ++col) {
+                const int32_t cell_idx = (r << 8) | col;
+                const float ca = g->cos_az32[cell_idx];
+                const float sa = g->sin_az32[cell_idx];
+                if (ca <= 0.0f) continue;
+                const float s = sa / (ca + std::fabs(sa));  // in (-1, +1)
+                const int32_t b = static_cast<int32_t>((s + 1.0f) * (0.5f * static_cast<float>(kBins - 1)) + 0.5f);
+                for (int32_t db = -1; db <= 1; ++db) {
+                    const int32_t bb = b + db;
+                    if (bb >= 0 && bb < kBins && (db == 0 || row_lut[bb] < 0)) {
+                        row_lut[bb] = static_cast<int16_t>(col);
+                    }
+                }
+            }
+        }
         return g;
     } catch (...) {
         return nullptr;
@@ -797,12 +848,11 @@ HUMAN_API uint32_t human_grid_encode_xyz_ring(void* raw_grid,
 
     constexpr float kMinR2 = 0.35f * 0.35f;
     constexpr float kMaxR2 = 8.00f * 8.00f;
-    constexpr float kRad2DegF = 57.29577951308232f;
     constexpr double kRad2DegD = 57.2957795130823208768;
+    constexpr int32_t kBins = NativeGridHandle::kCoarseBins;
+    constexpr float kBinScale = 0.5f * static_cast<float>(kBins - 1);
 
-    const int32_t* lookup = g->lookup.data();
-    const int32_t lookup_low = g->lookup_low;
-    const int32_t lookup_w = g->lookup_w;
+    const int16_t* coarse_lut = g->coarse_lut.data();
     const float* cos_az32 = g->cos_az32.data();
     const float* sin_az32 = g->sin_az32.data();
     const float* cos_el32 = g->cos_el32.data();
@@ -817,6 +867,7 @@ HUMAN_API uint32_t human_grid_encode_xyz_ring(void* raw_grid,
     uint32_t out_n = 0;
     uint32_t unknown_n = 0;
     uint32_t dup_n = 0;
+    int32_t prev_col = -1;
 
     for (uint32_t i = 0; i < n_points; ++i) {
         const uint16_t ring = ring_in[i];
@@ -827,22 +878,40 @@ HUMAN_API uint32_t human_grid_encode_xyz_ring(void* raw_grid,
         const float r2 = x * x + y * y + z * z;
         if (!std::isfinite(r2) || r2 < kMinR2 || r2 > kMaxR2) continue;
 
-        const float xy = std::sqrt(x * x + y * y);
-        const float az32 = std::atan2(y, x) * kRad2DegF;
-        const int32_t bin = static_cast<int32_t>(std::nearbyintf(az32 * 100.0f)) - lookup_low;
-
+        const int32_t ring_base = static_cast<int32_t>(ring) << 8;
         int32_t cell = -1;
-        if (bin >= 0 && bin < lookup_w) {
-            const int32_t col = lookup[static_cast<int32_t>(ring) * lookup_w + bin];
-            if (col >= 0) {
-                const int32_t cand = (static_cast<int32_t>(ring) << 8) | col;
-                const float dot_az = x * cos_az32[cand] + y * sin_az32[cand];
-                const float cross_az = std::fabs(y * cos_az32[cand] - x * sin_az32[cand]);
-                const float dot_el = xy * cos_el32[cand] + z * sin_el32[cand];
-                const float cross_el = std::fabs(z * cos_el32[cand] - xy * sin_el32[cand]);
-                if (dot_az > 0.0f && cross_az <= dot_az * tan_safe &&
-                    dot_el > 0.0f && cross_el <= dot_el * tan_safe) {
-                    cell = cand;
+
+        // Fast predictor 1: consecutive IFW192S points share col or step by +/-1 (zero trig/LUT!)
+        if (prev_col >= 0) {
+            const int32_t c0 = ring_base | prev_col;
+            if (test_grid_cell_fast(c0, x, y, z, cos_az32, sin_az32, cos_el32, sin_el32, tan_safe)) {
+                cell = c0;
+            } else if (prev_col > 0 &&
+                       test_grid_cell_fast(c0 - 1, x, y, z, cos_az32, sin_az32, cos_el32, sin_el32, tan_safe)) {
+                cell = c0 - 1;
+            } else if (prev_col + 1 < human_s3::kWidth &&
+                       test_grid_cell_fast(c0 + 1, x, y, z, cos_az32, sin_az32, cos_el32, sin_el32, tan_safe)) {
+                cell = c0 + 1;
+            }
+        }
+
+        // Fast predictor 2: L2-resident 196 KB diamond-angle LUT (zero atan2, 1 div!)
+        if (cell < 0 && x > 0.0f) {
+            const float s = y / (x + std::fabs(y));
+            const int32_t bin = static_cast<int32_t>((s + 1.0f) * kBinScale + 0.5f);
+            if (bin >= 0 && bin < kBins) {
+                const int32_t hint = coarse_lut[static_cast<size_t>(ring) * static_cast<size_t>(kBins) + static_cast<size_t>(bin)];
+                if (hint >= 0) {
+                    const int32_t c_hint = ring_base | hint;
+                    if (test_grid_cell_fast(c_hint, x, y, z, cos_az32, sin_az32, cos_el32, sin_el32, tan_safe)) {
+                        cell = c_hint;
+                    } else if (hint > 0 &&
+                               test_grid_cell_fast(c_hint - 1, x, y, z, cos_az32, sin_az32, cos_el32, sin_el32, tan_safe)) {
+                        cell = c_hint - 1;
+                    } else if (hint + 1 < human_s3::kWidth &&
+                               test_grid_cell_fast(c_hint + 1, x, y, z, cos_az32, sin_az32, cos_el32, sin_el32, tan_safe)) {
+                        cell = c_hint + 1;
+                    }
                 }
             }
         }
@@ -872,9 +941,10 @@ HUMAN_API uint32_t human_grid_encode_xyz_ring(void* raw_grid,
             ++unknown_n;
             continue;
         }
+        prev_col = cell & 255;
 
         const uint16_t r_mm = static_cast<uint16_t>(
-            std::max(1.0f, std::min(65535.0f, std::nearbyintf(std::sqrt(r2) * 1000.0f))));
+            std::max(1.0f, std::min(65535.0f, std::rintf(std::sqrt(r2) * 1000.0f))));
 
         if (g->cell_gen[cell] != gen) {
             if (out_n >= max_out) continue;

@@ -84,6 +84,8 @@ def deploy_and_verify():
         (S3_DIR / "web" / "vendor" / "OrbitControls.js", REMOTE_REPO + "/firmware/esp32s3_human/web/vendor/OrbitControls.js"),
         (S3_DIR / "web" / "vendor" / "human_s3_ui.css", REMOTE_REPO + "/firmware/esp32s3_human/web/vendor/human_s3_ui.css"),
         (S3_DIR / "web" / "vendor" / "human_s3_lib.js", REMOTE_REPO + "/firmware/esp32s3_human/web/vendor/human_s3_lib.js"),
+        (S3_DIR / "web" / "vendor" / "human_s3_scene.js", REMOTE_REPO + "/firmware/esp32s3_human/web/vendor/human_s3_scene.js"),
+        (S3_DIR / "web" / "vendor" / "human_s3_charts.js", REMOTE_REPO + "/firmware/esp32s3_human/web/vendor/human_s3_charts.js"),
         (S3_DIR / "web" / "vendor" / "human_s3_3d.js", REMOTE_REPO + "/firmware/esp32s3_human/web/vendor/human_s3_3d.js"),
         (HERE / "Dockerfile", REMOTE_STACK + "/human_s3/Dockerfile"),
         (HERE / "human_core_c_api.cpp", REMOTE_STACK + "/human_s3/human_core_c_api.cpp"),
@@ -96,6 +98,9 @@ def deploy_and_verify():
         (HERE / "hr10_shadow_adapter.py", REMOTE_STACK + "/human_s3/hr10_shadow_adapter.py"),
         (HERE / "session_catalog.py", REMOTE_STACK + "/human_s3/session_catalog.py"),
         (HERE / "native_human_tracker.py", REMOTE_STACK + "/human_s3/native_human_tracker.py"),
+        (HERE / "synthetic_scenes.py", REMOTE_STACK + "/human_s3/synthetic_scenes.py"),
+        (HERE / "perception_pipeline.py", REMOTE_STACK + "/human_s3/perception_pipeline.py"),
+        (HERE / "showcase_controller.py", REMOTE_STACK + "/human_s3/showcase_controller.py"),
         (HERE / "human_s3_service.py", REMOTE_STACK + "/human_s3/human_s3_service.py"),
     ]
     for src, dst in file_map:

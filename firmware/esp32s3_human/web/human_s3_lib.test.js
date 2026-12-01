@@ -137,7 +137,66 @@ function run() {
   const evsHr10 = evs.concat([{ kind: "info", text: "HR-10 SKEL15 3D骨架影子已启用 (confirmed=false)" }]);
   assert.strictEqual(lib.filterEvents(evsHr10, "env").length, 3);
 
-  console.log("human_s3_lib.test.js: ALL 9 ASSERTION GROUPS PASSED");
+  // 10. Dual-shadow semantic display resolution, conflict detection & FOV guard
+  const dualTrack = {
+    id: 5,
+    fall_state: "UPRIGHT",
+    semantic_label: "upright",
+    semantic_confidence: 0.49,
+    semantic_source: "hr09",
+    hr09_posture_label: "upright",
+    hr09_posture_confidence: 0.49,
+    hr09_posture_probs: { upright: 0.49, sit_squat_bend: 0.41, low_on_floor: 0.10 },
+    hr09_fall_candidate_state: "nonfall_candidate",
+    hr10_posture_label: "sit_squat_bend",
+    hr10_posture_confidence: 0.88,
+    hr10_posture_probs: { upright: 0.08, sit_squat_bend: 0.88, low_on_floor: 0.04 },
+    hr10_fall_candidate_state: "fov_truncated",
+    hr10_fov_edge_truncated: true,
+  };
+  const dAuto = lib.resolveSemanticDisplay(dualTrack, "auto");
+  assert.strictEqual(dAuto.consensus, "conflict");
+  assert.strictEqual(dAuto.primarySource, "hr10");
+  assert.strictEqual(dAuto.primaryLabel, "sit_squat_bend");
+  assert.strictEqual(dAuto.fovGuarded, true);
+  assert.strictEqual(lib.resolveSemanticDisplay(dualTrack, "hr09").primaryLabel, "upright");
+  assert.strictEqual(lib.resolveSemanticDisplay(dualTrack, "geom").primaryLabel, null);
+  assert.strictEqual(lib.hr09StateZh("fov_truncated"), "FOV边缘截断保护 (已抑制误锁)");
+
+  // 11. Auto-focus newly entering FALL_SUSPECTED track while respecting user pin
+  const sixTracks = [
+    { id: 1, fall_state: "UPRIGHT" },
+    { id: 2, fall_state: "UPRIGHT" },
+    { id: 3, fall_state: "FALL_SUSPECTED" },
+  ];
+  assert.strictEqual(lib.pickAutoFocusTrackId(sixTracks, "2", "2", new Set()), "3");
+  assert.strictEqual(lib.pickAutoFocusTrackId(sixTracks, "2", "2", new Set(["3"])), "2");
+  assert.strictEqual(lib.pickAutoFocusTrackId(sixTracks, "2", null, new Set(["3"])), "3");
+
+  // 12. Timeline alert jump (next / prev wrap)
+  const tl = [0, 1, 1, 2, 3, 3, 1, 3, 1];
+  assert.strictEqual(lib.findAlertFrameInTimeline(tl, 0, "next"), 4);
+  assert.strictEqual(lib.findAlertFrameInTimeline(tl, 4, "next"), 5);
+  assert.strictEqual(lib.findAlertFrameInTimeline(tl, 7, "next"), 4);
+  assert.strictEqual(lib.findAlertFrameInTimeline(tl, 7, "prev"), 5);
+  assert.strictEqual(lib.findAlertFrameInTimeline([0, 1, 1], 0, "next"), null);
+
+  // 13. Algorithm Architecture DAG view-model builder
+  const vm = lib.buildArchitectureViewModel(
+    { locked: 6, fall_suspected: 1, valid_cells: 15000, pipeline_stages: { decode_ms: 1.8, tracker_ms: 0.7, env_ms: 0.2, preview_ms: 1.0, hr09_ms: 2.1, hr10_ms: 8.5, total_ms: 14.3 } },
+    null,
+    { enabled: true },
+    { enabled: true, active_skeletons: 6 },
+    { converged: true, counts: { total: 9400 } },
+    { stage: "refined_plane" }
+  );
+  assert.strictEqual(vm.nodes.length, 7);
+  assert.strictEqual(vm.budgetMs, 100.0);
+  assert.ok(vm.budgetPct > 14 && vm.budgetPct < 15);
+  assert.strictEqual(vm.contracts.confirmed_enabled, false);
+  assert.strictEqual(vm.contracts.camera_enters_algorithm, false);
+
+  console.log("human_s3_lib.test.js: ALL 13 ASSERTION GROUPS PASSED");
 }
 
 run();

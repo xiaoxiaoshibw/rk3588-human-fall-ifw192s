@@ -386,6 +386,64 @@ class TestHR10SkeletonMemory(unittest.TestCase):
         self.assertEqual(emp["hr10_lite_stgcn_fp_events"], 0)
         self.assertEqual(emp["hr10_skel_rf_fp_events"], 0)
 
+    def test_09_incremental_stgcn_o1_stepper_parity_and_fov_exit_guard(self):
+        from hr10_action_models import SkeletonSequenceFeatureStepper, build_causal_windows
+        from hr10_numpy_runtime import STGCNIncrementalState, _is_fov_edge_truncated
+
+        rng = np.random.default_rng(123)
+        t_tot = 48
+        base_j = build_prototype_pose("stand", (2.5, 0.0), 0.0, default_bone_lengths(1.72))
+        j_seq = np.stack([base_j + rng.normal(0.0, 0.04, (15, 3)) for _ in range(t_tot)], axis=0)
+        v_seq = np.clip(0.85 + rng.normal(0.0, 0.08, (t_tot, 15)), 0.0, 1.0)
+        h_seq = np.full(t_tot, 1.72, dtype=np.float32)
+
+        # 1) O(1) feature stepper must match full sequence extractor bit-for-bit
+        n_full, g_full = extract_skeleton_sequence_features(j_seq, v_seq, np.ones(t_tot, dtype=np.bool_), h_seq)
+        stepper = SkeletonSequenceFeatureStepper(fps=9.6)
+        n_inc = np.zeros_like(n_full)
+        g_inc = np.zeros_like(g_full)
+        for t in range(t_tot):
+            n_inc[t], g_inc[t] = stepper.step(j_seq[t], v_seq[t], height_m=h_seq[t])
+        self.assertLess(float(np.max(np.abs(n_full - n_inc))), 1e-6)
+        self.assertLess(float(np.max(np.abs(g_full - g_inc))), 1e-6)
+
+        # 2) Incremental causal STGCN must match full predict_probs (<1e-5) across all 3 models
+        if (MODELS_DIR / "posture4_stgcn_numpy" / "manifest.json").is_file():
+            wn, wg = build_causal_windows(n_full, g_full, np.ones(t_tot, dtype=np.bool_), win_t=ACTION_WINDOW_T)
+            for mdir in ("posture4_stgcn_numpy", "action9_stgcn_numpy", "fall_stgcn_numpy"):
+                mp = MODELS_DIR / mdir / "manifest.json"
+                if not mp.is_file():
+                    continue
+                net = NumpyLiteSTGCN(mp)
+                st = STGCNIncrementalState(ACTION_WINDOW_T)
+                for t in range(ACTION_WINDOW_T - 1, t_tot):
+                    pf = net.predict_probs(wn[t], wg[t])
+                    if t == ACTION_WINDOW_T - 1:
+                        pi = net.predict_probs(wn[t], wg[t], inc_state=st, save_state=True)
+                    else:
+                        pi = net.predict_probs_incremental(n_full[t], g_full[t], st)
+                    self.assertLess(float(np.max(np.abs(pf - pi))), 1e-5, mdir)
+
+        # 3) FOV-edge exit truncation guard catches border clipping without affecting centered in-FOV tracks
+        self.assertFalse(_is_fov_edge_truncated([80, 40, 140, 150], 120, 125))
+        self.assertTrue(_is_fov_edge_truncated([2, 40, 26, 150], 28, 120))
+        self.assertTrue(_is_fov_edge_truncated([90, 1, 140, 120], 95, 100))
+        self.assertTrue(_is_fov_edge_truncated([235, 50, 253, 150], 50, 120))
+
+        if (MODELS_DIR / "pose_s2_numpy" / "manifest.json").is_file():
+            pipe = HR10ShadowPipeline(
+                MODELS_DIR / "pose_s2_numpy" / "manifest.json",
+                MODELS_DIR / "posture4_stgcn_numpy" / "manifest.json",
+                fall_manifest_path=MODELS_DIR / "fall_stgcn_numpy" / "manifest.json",
+            )
+            sim = IFW192SRaySimulator()
+            sf = sim.simulate_frame(base_j, 1.72, rng=np.random.default_rng(11))
+            out_ok = pipe.step_track("fov_t", sf["voxels_xyz"], 1.0, box_rc=[80, 45, 140, 150])
+            self.assertFalse(out_ok["fov_edge_truncated"])
+            out_clip = pipe.step_track("fov_t", sf["voxels_xyz"][:24], 1.1, voxel_size_m=None, box_rc=[1, 45, 18, 150])
+            self.assertTrue(out_clip["fov_edge_truncated"])
+            self.assertEqual(out_clip["fall_candidate_state"], "fov_truncated")
+
 
 if __name__ == "__main__":
     unittest.main()

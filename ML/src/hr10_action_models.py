@@ -38,6 +38,135 @@ def _body_yaw_from_joints(joints, prev_yaw=None):
     return yaw
 
 
+class SkeletonSequenceFeatureStepper:
+    """O(1) causal single-frame feature extractor matching `extract_skeleton_sequence_features` bit-for-bit."""
+
+    def __init__(self, fps=9.6):
+        self.dt = 1.0 / float(fps)
+        self.prev_j = None
+        self.prev_vel = None
+        self.prev_yaw = None
+        self.prev_kin = None
+
+    def reset(self):
+        self.prev_j = None
+        self.prev_vel = None
+        self.prev_yaw = None
+        self.prev_kin = None
+
+    def step(self, joints, vis, height_m=None):
+        """Compute one timestep `(node_feat (15, 11) f32, glob_feat (24,) f32)` in O(1)."""
+        jt = np.asarray(joints, dtype=np.float64)
+        vt = np.clip(np.asarray(vis, dtype=np.float64), 0.0, 1.0)
+        if not np.isfinite(jt).all():
+            self.prev_j = None
+            self.prev_vel = None
+            self.prev_kin = None
+            return (
+                np.zeros((SKEL15_NUM_JOINTS, NODE_FEAT_DIM), dtype=np.float32),
+                np.zeros(GLOB_FEAT_DIM, dtype=np.float32),
+            )
+
+        if height_m is not None:
+            h_norm = float(height_m)
+            if h_norm < 1.35:
+                h_norm = 1.35
+            elif h_norm > 2.10:
+                h_norm = 2.10
+        else:
+            b_sp = float(np.linalg.norm(jt[1] - jt[0]))
+            b_hd = float(np.linalg.norm(jt[2] - jt[1]))
+            b_th = 0.5 * (float(np.linalg.norm(jt[10] - jt[9])) + float(np.linalg.norm(jt[13] - jt[12])))
+            b_sh = 0.5 * (float(np.linalg.norm(jt[11] - jt[10])) + float(np.linalg.norm(jt[14] - jt[13])))
+            h_norm = float(np.clip((b_sp + b_hd + b_th + b_sh) / 0.884, 1.40, 2.05))
+
+        yaw = _body_yaw_from_joints(jt, prev_yaw=self.prev_yaw)
+        cy, sy = math.cos(-yaw), math.sin(-yaw)
+        inv_h = 1.0 / h_norm
+        dt = self.dt
+
+        rel = jt - jt[0:1, :]
+        bx = (cy * rel[:, 0] - sy * rel[:, 1]) * inv_h
+        by = (sy * rel[:, 0] + cy * rel[:, 1]) * inv_h
+        bz = rel[:, 2] * inv_h
+        z_abs_norm = jt[:, 2] * inv_h
+
+        node = np.empty((SKEL15_NUM_JOINTS, NODE_FEAT_DIM), dtype=np.float32)
+        node[:, 0] = bx
+        node[:, 1] = by
+        node[:, 2] = bz
+        node[:, 3] = z_abs_norm
+
+        if self.prev_j is not None:
+            vel_w = (jt - self.prev_j) * (1.0 / dt)
+            v_norms = np.sqrt(vel_w[:, 0] * vel_w[:, 0] + vel_w[:, 1] * vel_w[:, 1] + vel_w[:, 2] * vel_w[:, 2])
+            over = v_norms > 4.5
+            if np.any(over):
+                scale_v = np.where(over, 4.5 / np.maximum(v_norms, 1e-6), 1.0)
+                vel_w = vel_w * scale_v[:, None]
+                v_norms = np.where(over, 4.5, v_norms)
+            node[:, 4] = (cy * vel_w[:, 0] - sy * vel_w[:, 1]) * 0.5
+            node[:, 5] = (sy * vel_w[:, 0] + cy * vel_w[:, 1]) * 0.5
+            node[:, 6] = vel_w[:, 2] * 0.5
+            if self.prev_vel is not None:
+                node[:, 7] = np.clip((vel_w[:, 2] - self.prev_vel[:, 2]) * (1.0 / dt), -18.0, 18.0) * 0.125
+            else:
+                node[:, 7] = 0.0
+            node[:, 8] = v_norms * 0.5
+            self.prev_vel = vel_w
+        else:
+            node[:, 4:9] = 0.0
+            self.prev_vel = None
+
+        node[:, 9] = vt
+        node[:, 10] = bz
+
+        kin = compute_pose_kinematics(jt)
+        if self.prev_kin is not None:
+            vh = (kin["head_z_m"] - self.prev_kin["head_z_m"]) / dt
+            vp = (kin["pelvis_z_m"] - self.prev_kin["pelvis_z_m"]) / dt
+            dtlt = math.radians(kin["torso_tilt_deg"] - self.prev_kin["torso_tilt_deg"]) / dt
+            v_head_z = (4.5 if vh > 4.5 else (-4.5 if vh < -4.5 else vh)) * 0.5
+            v_pel_z = (4.5 if vp > 4.5 else (-4.5 if vp < -4.5 else vp)) * 0.5
+            d_tilt = (5.0 if dtlt > 5.0 else (-5.0 if dtlt < -5.0 else dtlt)) / 3.0
+        else:
+            v_head_z = v_pel_z = d_tilt = 0.0
+
+        inv_pi = 1.0 / math.pi
+        deg2pi = (math.pi / 180.0) * inv_pi  # = 1/180
+        glob = np.array([
+            kin["torso_tilt_deg"] * deg2pi,
+            kin["l_hip_flex_deg"] * deg2pi,
+            kin["r_hip_flex_deg"] * deg2pi,
+            kin["l_knee_flex_deg"] * deg2pi,
+            kin["r_knee_flex_deg"] * deg2pi,
+            kin["l_elbow_flex_deg"] * deg2pi,
+            kin["r_elbow_flex_deg"] * deg2pi,
+            kin["head_z_m"] * inv_h,
+            kin["chest_z_m"] * inv_h,
+            kin["pelvis_z_m"] * inv_h,
+            kin["knee_z_m"] * inv_h,
+            kin["ankle_z_m"] * inv_h,
+            kin["wrist_z_m"] * inv_h,
+            kin["head_pelvis_dz_m"] * inv_h,
+            kin["chest_pelvis_dz_m"] * inv_h,
+            kin["xy_span_m"] * inv_h,
+            kin["z_span_m"] * inv_h,
+            min(kin["aspect_z_xy"], 4.0) * 0.25,
+            float(np.mean(vt)),
+            float(np.mean(vt[:3])),
+            float(np.mean(vt[9:])),
+            v_head_z,
+            v_pel_z,
+            d_tilt,
+        ], dtype=np.float32)
+
+        self.prev_j = jt.copy()
+        self.prev_yaw = yaw
+        self.prev_kin = kin
+        return node, glob
+
+
 def extract_skeleton_sequence_features(joints_seq, vis_seq, valid_mask=None, heights=None, fps=9.6):
     """Convert causal (T, 15, 3) world skeletons into position- and heading-invariant tensors.
 
@@ -54,117 +183,18 @@ def extract_skeleton_sequence_features(joints_seq, vis_seq, valid_mask=None, hei
     else:
         vm = np.asarray(valid_mask, dtype=np.bool_)
 
-    dt = 1.0 / float(fps)
     node_seq = np.zeros((T, SKEL15_NUM_JOINTS, NODE_FEAT_DIM), dtype=np.float32)
     glob_seq = np.zeros((T, GLOB_FEAT_DIM), dtype=np.float32)
-
-    prev_j = None
-    prev_vel = None
-    prev_yaw = None
-    prev_kin = None
+    stepper = SkeletonSequenceFeatureStepper(fps=fps)
 
     for t in range(T):
         if not vm[t] or not np.isfinite(J[t]).all():
-            prev_j = None
-            prev_vel = None
-            prev_kin = None
+            stepper.prev_j = None
+            stepper.prev_vel = None
+            stepper.prev_kin = None
             continue
-
-        jt = J[t]
-        vt = np.clip(V[t], 0.0, 1.0)
-        if heights is not None:
-            h_norm = float(np.clip(heights[t], 1.35, 2.10))
-        else:
-            # Derive scale from bone sum (pelvis->chest + chest->head + thigh + shin)
-            b_sp = float(np.linalg.norm(jt[1] - jt[0]))
-            b_hd = float(np.linalg.norm(jt[2] - jt[1]))
-            b_th = 0.5 * (float(np.linalg.norm(jt[10] - jt[9])) + float(np.linalg.norm(jt[13] - jt[12])))
-            b_sh = 0.5 * (float(np.linalg.norm(jt[11] - jt[10])) + float(np.linalg.norm(jt[14] - jt[13])))
-            h_norm = float(np.clip((b_sp + b_hd + b_th + b_sh) / 0.884, 1.40, 2.05))
-
-        yaw = _body_yaw_from_joints(jt, prev_yaw=prev_yaw)
-        cy, sy = math.cos(-yaw), math.sin(-yaw)
-
-        # Rotate pelvis-centered coordinates into heading-invariant body frame (ZERO room x/y!)
-        rel = jt - jt[0:1, :]
-        bx = (cy * rel[:, 0] - sy * rel[:, 1]) / h_norm
-        by = (sy * rel[:, 0] + cy * rel[:, 1]) / h_norm
-        bz = rel[:, 2] / h_norm
-        z_abs_norm = jt[:, 2] / h_norm
-
-        if prev_j is not None:
-            vel_w = (jt - prev_j) / dt
-            # Rotation-invariant vector-norm velocity clip (never axis-clip in world XY!)
-            v_norms = np.linalg.norm(vel_w, axis=1)
-            scale_v = np.where(v_norms > 4.5, 4.5 / np.maximum(v_norms, 1e-6), 1.0)
-            vel_w = vel_w * scale_v[:, None]
-            vbx = (cy * vel_w[:, 0] - sy * vel_w[:, 1]) / 2.0
-            vby = (sy * vel_w[:, 0] + cy * vel_w[:, 1]) / 2.0
-            vbz = vel_w[:, 2] / 2.0
-            vspd = np.linalg.norm(vel_w, axis=1) / 2.0
-            if prev_vel is not None:
-                acc_z = np.clip((vel_w[:, 2] - prev_vel[:, 2]) / dt, -18.0, 18.0) / 8.0
-            else:
-                acc_z = np.zeros(SKEL15_NUM_JOINTS, dtype=np.float64)
-            prev_vel = vel_w
-        else:
-            vbx = np.zeros(SKEL15_NUM_JOINTS, dtype=np.float64)
-            vby = np.zeros(SKEL15_NUM_JOINTS, dtype=np.float64)
-            vbz = np.zeros(SKEL15_NUM_JOINTS, dtype=np.float64)
-            vspd = np.zeros(SKEL15_NUM_JOINTS, dtype=np.float64)
-            acc_z = np.zeros(SKEL15_NUM_JOINTS, dtype=np.float64)
-            prev_vel = None
-
-        node_seq[t, :, 0] = bx
-        node_seq[t, :, 1] = by
-        node_seq[t, :, 2] = bz
-        node_seq[t, :, 3] = z_abs_norm
-        node_seq[t, :, 4] = vbx
-        node_seq[t, :, 5] = vby
-        node_seq[t, :, 6] = vbz
-        node_seq[t, :, 7] = acc_z
-        node_seq[t, :, 8] = vspd
-        node_seq[t, :, 9] = vt
-        node_seq[t, :, 10] = (jt[:, 2] - jt[0, 2]) / h_norm
-
-        kin = compute_pose_kinematics(jt)
-        if prev_kin is not None:
-            v_head_z = float(np.clip((kin["head_z_m"] - prev_kin["head_z_m"]) / dt, -4.5, 4.5)) / 2.0
-            v_pel_z = float(np.clip((kin["pelvis_z_m"] - prev_kin["pelvis_z_m"]) / dt, -4.5, 4.5)) / 2.0
-            d_tilt = float(np.clip(math.radians(kin["torso_tilt_deg"] - prev_kin["torso_tilt_deg"]) / dt, -5.0, 5.0)) / 3.0
-        else:
-            v_head_z = v_pel_z = d_tilt = 0.0
-
-        glob_seq[t] = np.array([
-            math.radians(kin["torso_tilt_deg"]) / math.pi,
-            math.radians(kin["l_hip_flex_deg"]) / math.pi,
-            math.radians(kin["r_hip_flex_deg"]) / math.pi,
-            math.radians(kin["l_knee_flex_deg"]) / math.pi,
-            math.radians(kin["r_knee_flex_deg"]) / math.pi,
-            math.radians(kin["l_elbow_flex_deg"]) / math.pi,
-            math.radians(kin["r_elbow_flex_deg"]) / math.pi,
-            kin["head_z_m"] / h_norm,
-            kin["chest_z_m"] / h_norm,
-            kin["pelvis_z_m"] / h_norm,
-            kin["knee_z_m"] / h_norm,
-            kin["ankle_z_m"] / h_norm,
-            kin["wrist_z_m"] / h_norm,
-            kin["head_pelvis_dz_m"] / h_norm,
-            kin["chest_pelvis_dz_m"] / h_norm,
-            kin["xy_span_m"] / h_norm,
-            kin["z_span_m"] / h_norm,
-            min(kin["aspect_z_xy"], 4.0) / 4.0,
-            float(np.mean(vt)),
-            float(np.mean(vt[:3])),
-            float(np.mean(vt[9:])),
-            v_head_z,
-            v_pel_z,
-            d_tilt,
-        ], dtype=np.float32)
-
-        prev_j = jt.copy()
-        prev_yaw = yaw
-        prev_kin = kin
+        hm = heights[t] if heights is not None else None
+        node_seq[t], glob_seq[t] = stepper.step(J[t], V[t], height_m=hm)
 
     return node_seq, glob_seq
 

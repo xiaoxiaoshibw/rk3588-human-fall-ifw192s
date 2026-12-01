@@ -1,21 +1,11 @@
 """Dual-mode RK3588 container service for 3D static environment modeling, multi-person human
 recognition, posture/state detection, fall monitoring, and full-showcase WebUI (:8896).
 
-Modes (HUMAN_S3_INPUT_MODE / --input-mode):
-  - foxglove (default): Runs firmware/esp32s3_human C++17 multi-person core as native
-    libhuman_tracker.so/.dll subscribing read-only to Foxglove ws://127.0.0.1:8765
-    (/innolidar_points + optional /inno_imu), running SilentGroundRefiner,
-    StaticEnvVoxelMapper, lightweight 2D depth preview, and optional read-only HR-09 v2
-    pure-NumPy shadow posture/fall-candidate sidecar.
-  - serial: Connects to a physical ESP32-S3 over UART using human_s3_web.follow_serial_device().
-  - session: Read-only offline replay of a recorded IFW192S session (meta.json + points.bin).
-  - demo: Built-in synthetic 3-person room showcase (1 fall + 2 upright + anti-ghost room).
-  - demo6: Built-in synthetic 6-person crowd showcase (6 concurrent locked humans: 1 fall + 1 bend + 4 walk).
-  - replay: Replays a recorded Protocol 2 JSONL file over HTTP/SSE.
-
-Also supports runtime interactive switching across live / demo / demo6 / read-only sessions
-catalog (--sessions-dir), playback pause/resume/step/seek/speed, synchronized RGB visual
-reference (/api/camera/frame), and diagnostics export (/api/diagnostics).
+Modular architecture:
+  - synthetic_scenes.py: cached static-room 3-person (`demo`) & 6-person (`demo6`) generators
+  - perception_pipeline.py: C++17 tracker + ground/env + shared voxel decode + HR-09/HR-10 dual shadow + architecture DAG
+  - showcase_controller.py: interactive source switcher + bounded causal LRU replay cache + playback control
+  - human_s3_service.py: HumanS3ServiceHub, HTTP/SSE API handler (incl. /api/architecture), CLI entry point
 
 Python 3.8.10+ and NumPy 1.17.4+ compatible. confirmed_enabled=false; semantic_truth=UNKNOWN.
 """
@@ -24,7 +14,6 @@ from collections import deque
 from http import HTTPStatus
 from http.server import ThreadingHTTPServer
 import json
-import math
 import os
 from pathlib import Path
 import signal
@@ -51,10 +40,29 @@ from human_s3_web import (  # noqa: E402
     make_handler,
 )
 from native_human_tracker import NativeHumanTracker  # noqa: E402
+from perception_pipeline import (  # noqa: E402
+    VALID_SEMANTIC_SOURCES,
+    annotate_dual_shadow_consensus,
+    build_architecture_descriptor,
+    decode_track_voxels,
+    process_cloud_payload,
+    step_perception_frame,
+)
 from pointcloud_grid import HUMAN_CELL_DTYPE, IFW192SHumanGrid  # noqa: E402
 from preview_2d import RangePreview2DEncoder  # noqa: E402
 from session_catalog import SessionCameraCache, discover_sessions, is_safe_session_id  # noqa: E402
+from showcase_controller import (  # noqa: E402
+    BoundedReplayCache,
+    ShowcaseController,
+    _SESSION_ROW_DTYPE,
+    _frame_timeline_code,
+)
 from static_env_mapper import StaticEnvVoxelMapper  # noqa: E402
+from synthetic_scenes import (  # noqa: E402
+    DEMO_CYCLE_FRAMES,
+    generate_synthetic_crowd6_cells,
+    generate_synthetic_room_cells,
+)
 from world_leveling import (  # noqa: E402
     STAGE_REFINED_PLANE,
     SilentGroundRefiner,
@@ -71,35 +79,6 @@ DEFAULT_AZ_CSV = "/config/calibration/ifw192s_azimuth_192x256.csv"
 DEFAULT_EL_CSV = "/config/calibration/ifw192s_elevation_192x256.csv"
 DEFAULT_ENV_MAP_DIR = "/data/env_maps"
 DEFAULT_LIB_PATH = _HERE / ("libhuman_tracker.dll" if os.name == "nt" else "libhuman_tracker.so")
-
-DEMO_CYCLE_FRAMES = 180
-
-# Raw points.bin record layout matching src/human_fall_detection/core/capture_input.py (28 B stride)
-_SESSION_ROW_DTYPE = np.dtype([
-    ("x", "<f4"),
-    ("y", "<f4"),
-    ("z", "<f4"),
-    ("intensity", "<f4"),
-    ("ring", "<u2"),
-    ("_pad1", "<u2"),
-    ("timestamp", "<f4"),
-    ("_pad2", "<f4"),
-])
-
-
-def _frame_timeline_code(frame):
-    """Compact timeline severity code: 0=empty, 1=upright, 2=falling, 3=suspected."""
-    tracks = frame.get("tracks") or []
-    if not tracks:
-        return 0
-    best = 1
-    for tr in tracks:
-        st = tr.get("fall_state")
-        if st == "FALL_SUSPECTED":
-            return 3
-        if st == "FALLING":
-            best = 2
-    return best
 
 
 class LatestSlot:
@@ -139,7 +118,7 @@ class LatestSlot:
 
 
 class HumanS3ServiceHub(HumanLiveHub):
-    """HumanLiveHub extended with /healthz, /api/env_map, /api/sources, /api/diagnostics, HR-09 & HR-10 shadow."""
+    """HumanLiveHub extended with /healthz, /api/architecture, /api/env_map, /api/sources, /api/diagnostics, HR-09 & HR-10 shadow."""
 
     def __init__(
         self,
@@ -167,10 +146,12 @@ class HumanS3ServiceHub(HumanLiveHub):
         self._hr09_sidecar = hr09_sidecar
         self._hr10_sidecar = hr10_sidecar
         self._live_camera_url = live_camera_url or None
+        self._semantic_source_pref = "auto"
         self._controller = None
         self._started_wall_s = round(time.time(), 3)
         self._reset_bg_event = threading.Event()
         self._rebuild_env_event = threading.Event()
+        self._decode_ms_ring = deque(maxlen=200)
         self._total_ms_ring = deque(maxlen=200)
         self._tracker_ms_ring = deque(maxlen=200)
         self._env_ms_ring = deque(maxlen=200)
@@ -200,8 +181,40 @@ class HumanS3ServiceHub(HumanLiveHub):
             "last_frame_mono_s": None,
         }
 
+    @property
+    def semantic_source_pref(self):
+        with self._lock:
+            return self._semantic_source_pref
+
+    def set_semantic_source_pref(self, source):
+        src = str(source or "auto").strip().lower()
+        if src not in VALID_SEMANTIC_SOURCES:
+            return {"ok": False, "error": "invalid_semantic_source: {}".format(src)}
+        with self._lock:
+            self._semantic_source_pref = src
+            self._events.appendleft({
+                "wall_ms": round(time.time() * 1000.0, 1),
+                "kind": "info",
+                "text": "语义显示偏好切换为 {} (只读视图，不改写 C++17 规则链)".format(src.upper()),
+            })
+            self._broadcast_locked("semantic_source", {"source": src})
+        if self._controller is not None:
+            self._controller.invalidate_cache()
+        return {"ok": True, "source": src}
+
     def attach_controller(self, controller):
         self._controller = controller
+
+    def broadcast_seek_progress(self, current_idx, target_idx, total_frames):
+        with self._lock:
+            self._broadcast_locked(
+                "seek_progress",
+                {
+                    "frame_idx": int(current_idx),
+                    "target_idx": int(target_idx),
+                    "total_frames": int(total_frames),
+                },
+            )
 
     def update_source_context(self, *, input_mode, source_label, endpoint, device_updates=None):
         with self._lock:
@@ -231,6 +244,8 @@ class HumanS3ServiceHub(HumanLiveHub):
         if self._hr09_sidecar is None:
             return {"ok": True, "available": False, "enabled": False}
         state = self._hr09_sidecar.set_enabled(bool(enabled))
+        if self._controller is not None:
+            self._controller.invalidate_cache()
         summary = self._hr09_sidecar.status_summary()
         with self._lock:
             self._events.appendleft({
@@ -245,6 +260,8 @@ class HumanS3ServiceHub(HumanLiveHub):
         if self._hr10_sidecar is None:
             return {"ok": True, "available": False, "enabled": False}
         state = self._hr10_sidecar.set_enabled(bool(enabled))
+        if self._controller is not None:
+            self._controller.invalidate_cache()
         summary = self._hr10_sidecar.status_summary()
         with self._lock:
             self._events.appendleft({
@@ -259,6 +276,8 @@ class HumanS3ServiceHub(HumanLiveHub):
 
     def request_background_reset(self):
         self._reset_bg_event.set()
+        if self._controller is not None:
+            self._controller.invalidate_cache()
         self.clear_history()
 
     def consume_background_reset(self):
@@ -270,10 +289,10 @@ class HumanS3ServiceHub(HumanLiveHub):
     def request_env_rebuild(self):
         version = 0
         if self._env_mapper is not None:
-            # Clear plane_sha binding (None) so the worker's post-reset refined_plane
-            # always binds cleanly and never skips cleanup if the room plane SHA repeats.
             version = self._env_mapper.rebuild(plane_sha=None)
         self._rebuild_env_event.set()
+        if self._controller is not None:
+            self._controller.invalidate_cache()
         with self._lock:
             self._events.appendleft({
                 "wall_ms": round(time.time() * 1000.0, 1),
@@ -361,6 +380,7 @@ class HumanS3ServiceHub(HumanLiveHub):
         snap["hr09_shadow"] = self._hr09_sidecar.status_summary() if self._hr09_sidecar is not None else None
         snap["hr10_shadow"] = self._hr10_sidecar.status_summary() if self._hr10_sidecar is not None else None
         snap["live_camera_url"] = self._live_camera_url
+        snap["semantic_source_pref"] = self._semantic_source_pref
         if self._controller is not None:
             snap["sources"] = self._controller.sources_payload()
         snap["confirmed_enabled"] = False
@@ -370,6 +390,7 @@ class HumanS3ServiceHub(HumanLiveHub):
     def record_timings(
         self,
         *,
+        decode_ms=None,
         total_ms=None,
         tracker_ms=None,
         env_ms=None,
@@ -378,6 +399,8 @@ class HumanS3ServiceHub(HumanLiveHub):
         hr10_ms=None,
     ):
         with self._lock:
+            if decode_ms is not None:
+                self._decode_ms_ring.append(float(decode_ms))
             if total_ms is not None:
                 self._total_ms_ring.append(float(total_ms))
                 if len(self._total_ms_ring) >= 5:
@@ -446,6 +469,9 @@ class HumanS3ServiceHub(HumanLiveHub):
                 "metrics": metrics,
             }
 
+    def architecture(self):
+        return build_architecture_descriptor(self)
+
     def diagnostics(self):
         """Comprehensive read-only diagnostic summary for UI modal and JSON export."""
         h = self.health()
@@ -455,6 +481,8 @@ class HumanS3ServiceHub(HumanLiveHub):
 
             timings = {
                 "samples": len(self._total_ms_ring),
+                "decode_p50_ms": _pct(self._decode_ms_ring, 50.0),
+                "decode_p95_ms": _pct(self._decode_ms_ring, 95.0),
                 "total_p50_ms": _pct(self._total_ms_ring, 50.0),
                 "total_p95_ms": _pct(self._total_ms_ring, 95.0),
                 "tracker_p50_ms": _pct(self._tracker_ms_ring, 50.0),
@@ -468,11 +496,13 @@ class HumanS3ServiceHub(HumanLiveHub):
             clients_count = len(self._subscribers)
 
         sources_summary = self._controller.sources_payload() if self._controller is not None else None
+        cache_stats = self._controller.cache_summary() if self._controller is not None else None
         return {
             "ok": True,
             "generated_wall_s": round(time.time(), 3),
             "health": h,
             "timings": timings,
+            "cache": cache_stats,
             "sse_clients": clients_count,
             "events_buffered": events_count,
             "sources_available": len(sources_summary["sources"]) if sources_summary else 1,
@@ -482,6 +512,7 @@ class HumanS3ServiceHub(HumanLiveHub):
                 "confirmed_enabled": False,
                 "semantic_truth": "UNKNOWN",
                 "real_human_mpjpe_mm": "UNKNOWN",
+                "rk3588_board_latency_ms": "UNKNOWN",
                 "camera_enters_algorithm": False,
                 "hr09_mutates_rule_chain": False,
                 "hr10_mutates_rule_chain": False,
@@ -506,7 +537,7 @@ def _read_json_body(handler):
 
 
 def make_service_handler(hub, controller=None, camera_cache=None):
-    """Wrap human_s3_web handler with full-showcase APIs, /healthz, /api/env_map/*, /api/camera/frame."""
+    """Wrap human_s3_web handler with full-showcase APIs, /healthz, /api/architecture, /api/env_map/*, /api/camera/frame."""
     BaseHandler = make_handler(hub)
 
     class ServiceHandler(BaseHandler):
@@ -519,6 +550,10 @@ def make_service_handler(hub, controller=None, camera_cache=None):
                 return
             if path == "/api/diagnostics":
                 body = (json.dumps(hub.diagnostics(), ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+                self._send_bytes(HTTPStatus.OK, "application/json; charset=utf-8", body)
+                return
+            if path == "/api/architecture":
+                body = (json.dumps(hub.architecture(), ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
                 self._send_bytes(HTTPStatus.OK, "application/json; charset=utf-8", body)
                 return
             if path == "/api/sources":
@@ -540,6 +575,7 @@ def make_service_handler(hub, controller=None, camera_cache=None):
                         "hr09_shadow": hub._hr09_sidecar.status_summary() if hub._hr09_sidecar else None,
                         "hr10_shadow": hub._hr10_sidecar.status_summary() if hub._hr10_sidecar else None,
                         "live_camera_url": hub._live_camera_url,
+                        "semantic_source_pref": hub.semantic_source_pref,
                     }
                 body = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
                 self._send_bytes(HTTPStatus.OK, "application/json; charset=utf-8", body)
@@ -628,6 +664,13 @@ def make_service_handler(hub, controller=None, camera_cache=None):
                 body = (json.dumps(res, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
                 self._send_bytes(code, "application/json; charset=utf-8", body)
                 return
+            if path == "/api/semantic/source":
+                req = _read_json_body(self)
+                res = hub.set_semantic_source_pref(req.get("source"))
+                code = HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST
+                body = (json.dumps(res, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+                self._send_bytes(code, "application/json; charset=utf-8", body)
+                return
             if path == "/api/hr09/toggle":
                 req = _read_json_body(self)
                 enabled_req = req.get("enabled")
@@ -680,196 +723,6 @@ def make_service_handler(hub, controller=None, camera_cache=None):
             super().do_POST()
 
     return ServiceHandler
-
-
-def step_perception_frame(
-    cells,
-    tracker,
-    *,
-    seq,
-    dt_sec,
-    decode_ms=0.0,
-    valid_cells_override=None,
-    ground_refiner=None,
-    env_mapper=None,
-    env_wait_frames=20,
-    recv_wall_ms=None,
-    recv_mono_ms=None,
-    preview_encoder=None,
-    hr09_sidecar=None,
-    hr10_sidecar=None,
-    fast_forward=False,
-    stamp_s=None,
-    calibration_sha="default",
-    playback_info=None,
-):
-    """Run one unified frame through C++17 tracker + SilentGroundRefiner + StaticEnvVoxelMapper + optional 2D preview, HR-09 & HR-10 shadow."""
-    step_res = tracker.step(cells, dt_sec=dt_sec, extract_human_voxels=True)
-    tracker_ms = step_res["tracker_ms"]
-
-    env_t0 = time.perf_counter()
-    plane_summary = None
-    env_summary = None
-
-    if ground_refiner is not None:
-        # Feed upright foot height samples from locked upright humans for foot-anchor fallback / cross-check
-        foot_changed = False
-        for tr in step_res.get("tracks", ()):
-            if tr.get("fall_state") == "UPRIGHT" and tr.get("height_m", 0.0) >= 0.95:
-                wxyz = tr.get("world_xyz_m") or [0.0, 0.0, 0.0]
-                if ground_refiner.observe_upright_foot(tr.get("h_p05", 0.0), wxyz[0], wxyz[1]):
-                    foot_changed = True
-
-        static_pts = tracker.extract_static_points(2000) if ground_refiner.is_check_due() else None
-        plane_changed = ground_refiner.observe_frame(static_pts) or foot_changed
-        plane_summary = ground_refiner.summary_dict()
-        if plane_changed:
-            n = ground_refiner.normal
-            tracker.set_world_plane(float(n[0]), float(n[1]), float(n[2]), ground_refiner.effective_offset_m)
-
-    if env_mapper is not None:
-        if plane_summary is not None:
-            env_mapper.on_plane_updated(plane_summary)
-        # Wait for refined_plane (normally converges in ~10 frames) unless already converged
-        # or floorless fallback window elapsed since ground_refiner started/reset.
-        ready_for_env = (
-            ground_refiner is None
-            or ground_refiner.stage == STAGE_REFINED_PLANE
-            or ground_refiner.frames_seen >= env_wait_frames
-        )
-        if ready_for_env and not env_mapper.is_frozen:
-            fidx = step_res.get("frame_index", 0)
-            if not env_mapper.is_converged or (fidx % 25 == 0):
-                static_vox = tracker.extract_static_voxels(voxel_size_m=env_mapper.voxel_size_m)
-                env_mapper.ingest_voxels(static_vox, plane_summary=plane_summary)
-        env_summary = env_mapper.status_summary()
-
-    env_ms = round((time.perf_counter() - env_t0) * 1000.0, 3)
-
-    preview_2d = None
-    preview_ms = 0.0
-    if preview_encoder is not None:
-        p_t0 = time.perf_counter()
-        preview_2d = preview_encoder.encode_cells(cells)
-        preview_ms = round((time.perf_counter() - p_t0) * 1000.0, 3)
-
-    tracks = step_res.get("tracks", [])
-    eff_stamp = (
-        float(stamp_s)
-        if stamp_s is not None
-        else (float(step_res.get("frame_index", 0)) * max(0.01, float(dt_sec)))
-    )
-    hr09_summary = None
-    hr09_ms = 0.0
-    if hr09_sidecar is not None:
-        hr09_summary = hr09_sidecar.annotate_tracks(tracks, eff_stamp, calibration_sha=calibration_sha)
-        hr09_ms = float(hr09_summary.get("shadow_ms", 0.0) or 0.0)
-
-    hr10_summary = None
-    hr10_ms = 0.0
-    if hr10_sidecar is not None:
-        fill_shared = hr09_sidecar is None or not hr09_sidecar.enabled
-        hr10_summary = hr10_sidecar.annotate_tracks(
-            tracks,
-            eff_stamp,
-            fill_shared_semantic=fill_shared,
-            fast_forward=bool(fast_forward),
-        )
-        hr10_ms = float(hr10_summary.get("shadow_ms", 0.0) or 0.0)
-
-    total_ms = round(
-        float(decode_ms) + float(tracker_ms) + float(env_ms) + float(preview_ms) + float(hr09_ms) + float(hr10_ms),
-        3,
-    )
-
-    valid_cells = (
-        int(valid_cells_override)
-        if valid_cells_override is not None
-        else int(step_res.get("valid_cells", len(cells)))
-    )
-    frame = {
-        "seq": int(seq),
-        "state": step_res["state"] if step_res.get("ok") else "UNKNOWN",
-        "warmup": 0,
-        "locked": step_res.get("locked", 0),
-        "candidates": step_res.get("candidates", 0),
-        "tentative": step_res.get("tentative", 0),
-        "valid_cells": step_res.get("valid_cells", valid_cells),
-        "fg_seeds": step_res.get("fg_seeds", 0),
-        "fall_suspected": step_res.get("fall_suspected", 0),
-        "human_voxels_total": step_res.get("human_voxels_total", 0),
-        "records": valid_cells,
-        "materialize_ms": round(float(decode_ms), 3),
-        "tracker_ms": tracker_ms,
-        "env_ms": env_ms,
-        "preview_ms": preview_ms,
-        "hr09_ms": hr09_ms,
-        "hr10_ms": hr10_ms,
-        "latency_ms": total_ms,
-        "tracks": tracks,
-        "plane": plane_summary,
-        "env_map": env_summary,
-        "confirmed_enabled": False,
-        "semantic_truth": "UNKNOWN",
-    }
-    if preview_2d is not None:
-        frame["preview_2d"] = preview_2d
-    if hr09_summary is not None:
-        frame["hr09_shadow"] = hr09_summary
-    if hr10_summary is not None:
-        frame["hr10_shadow"] = hr10_summary
-    if playback_info is not None:
-        frame["playback"] = playback_info
-    if recv_wall_ms is not None:
-        frame["host_wall_ms"] = recv_wall_ms
-    if recv_mono_ms is not None:
-        frame["host_mono_ms"] = recv_mono_ms
-    return frame
-
-
-def process_cloud_payload(
-    raw_payload,
-    grid,
-    tracker,
-    *,
-    prev_stamp_s=None,
-    previous_seq=None,
-    recv_wall_ms=None,
-    recv_mono_ms=None,
-    ground_refiner=None,
-    env_mapper=None,
-    preview_encoder=None,
-    hr09_sidecar=None,
-    hr10_sidecar=None,
-):
-    """Decode one ROS1 PointCloud2 frame and run unified tracking + leveling + env mapping."""
-    cloud, cells, decode_stats = grid.decode_cloud_bytes(raw_payload)
-    seq = int(cloud.header.seq)
-    stamp_s = float(cloud.header.stamp.secs) + float(cloud.header.stamp.nsecs) * 1e-9
-    seq_gap = previous_seq is not None and seq != (previous_seq + 1) % (2 ** 32)
-    if prev_stamp_s is None or stamp_s <= prev_stamp_s:
-        dt_sec = 0.104
-    else:
-        dt_sec = stamp_s - prev_stamp_s
-
-    frame = step_perception_frame(
-        cells,
-        tracker,
-        seq=seq,
-        dt_sec=dt_sec,
-        decode_ms=decode_stats["decode_ms"],
-        valid_cells_override=decode_stats["valid_cells"],
-        ground_refiner=ground_refiner,
-        env_mapper=env_mapper,
-        recv_wall_ms=recv_wall_ms,
-        recv_mono_ms=recv_mono_ms,
-        preview_encoder=preview_encoder,
-        hr09_sidecar=hr09_sidecar,
-        hr10_sidecar=hr10_sidecar,
-        stamp_s=stamp_s,
-        calibration_sha=getattr(grid, "sha256", "default"),
-    )
-    return frame, seq, stamp_s, seq_gap, decode_stats
 
 
 def _foxglove_reader_loop(
@@ -934,993 +787,6 @@ def _foxglove_reader_loop(
                 hub.reset_input("closed", "Foxglove 连接中断，正在重连: {}".format(exc))
                 hub.request_background_reset()
             stop_event.wait(1.0)
-
-
-def generate_synthetic_room_cells(frame_idx, pitch_deg=26.0, sensor_height_m=1.35):
-    """Synthesize a realistic 3D room (floor + back/side walls + table) with 3 people (1 falls & recovers).
-
-    Returns contiguous HUMAN_CELL_DTYPE array in sensor coordinates.
-    """
-    p = math.radians(float(pitch_deg))
-    cp, sp = math.cos(p), math.sin(p)
-
-    def w2s_arr(wx, wy, wz):
-        dz = wz - sensor_height_m
-        sx = cp * wx - sp * dz
-        sy = wy
-        sz = sp * wx + cp * dz
-        return sx, sy, sz
-
-    best_r = np.full(192 * 256, 1e9, dtype=np.float32)
-    pts_x = np.zeros(192 * 256, dtype=np.float32)
-    pts_y = np.zeros(192 * 256, dtype=np.float32)
-    pts_z = np.zeros(192 * 256, dtype=np.float32)
-
-    def paint(rows, cols, wx, wy, wz):
-        sx, sy, sz = w2s_arr(wx, wy, wz)
-        rng = np.sqrt(sx * sx + sy * sy + sz * sz)
-        ok = (rows >= 0) & (rows < 192) & (cols >= 0) & (cols < 256) & (rng >= 0.4) & (rng <= 7.8)
-        if not np.any(ok):
-            return
-        idx = rows[ok] * 256 + cols[ok]
-        r_ok = rng[ok]
-        better = r_ok < best_r[idx]
-        idx_b = idx[better]
-        best_r[idx_b] = r_ok[better]
-        pts_x[idx_b] = sx[ok][better]
-        pts_y[idx_b] = sy[ok][better]
-        pts_z[idx_b] = sz[ok][better]
-
-    # 1. Floor (rows 124..186, cols 16..240)
-    rr, cc = np.meshgrid(np.arange(124, 186, dtype=np.int32), np.arange(16, 240, dtype=np.int32), indexing="ij")
-    fx = 1.15 + (186 - rr.ravel()) * 0.075
-    fy = (128 - cc.ravel()) * 0.024
-    fz = np.zeros_like(fx, dtype=np.float32)
-    paint(rr.ravel(), cc.ravel(), fx.astype(np.float32), fy.astype(np.float32), fz)
-
-    # 2. Back wall at x = 5.4 m (rows 22..126, cols 20..236)
-    rr, cc = np.meshgrid(np.arange(22, 126, dtype=np.int32), np.arange(20, 236, dtype=np.int32), indexing="ij")
-    wx = np.full(rr.size, 5.4, dtype=np.float32)
-    wy = (128 - cc.ravel()).astype(np.float32) * 0.025
-    wz = (126 - rr.ravel()).astype(np.float32) * 0.023
-    paint(rr.ravel(), cc.ravel(), wx, wy, wz)
-
-    # 3. Left wall at y = +2.6 m (rows 28..126, cols 8..22)
-    rr, cc = np.meshgrid(np.arange(28, 126, dtype=np.int32), np.arange(8, 22, dtype=np.int32), indexing="ij")
-    wx = (1.8 + (cc.ravel() - 8) * 0.25).astype(np.float32)
-    wy = np.full(rr.size, 2.6, dtype=np.float32)
-    wz = (126 - rr.ravel()).astype(np.float32) * 0.023
-    paint(rr.ravel(), cc.ravel(), wx, wy, wz)
-
-    # 4. Furniture desk on right side (x in 3.6..4.4, y in -2.1..-1.1, z in 0.0..0.78)
-    rr, cc = np.meshgrid(np.arange(92, 126, dtype=np.int32), np.arange(182, 222, dtype=np.int32), indexing="ij")
-    wx = np.full(rr.size, 3.85, dtype=np.float32)
-    wy = (-1.15 - (cc.ravel() - 182) * 0.024).astype(np.float32)
-    wz = ((126 - rr.ravel()) * 0.023).astype(np.float32)
-    paint(rr.ravel(), cc.ravel(), wx, wy, wz)
-
-    # 5. Three real-shaped curved 3D people (starting after f15 so room plane converges cleanly)
-    t = frame_idx % DEMO_CYCLE_FRAMES
-    if t >= 15:
-        u = t - 15
-        p1_y = 1.15 - 0.55 * math.sin(u * 0.055)
-        p1_x = 2.95 + 0.25 * math.cos(u * 0.04)
-        p2_x = 2.65
-        if u < 30:
-            p2_y = -0.35 + min(0.45, u * 0.03)
-            p2_ztop, p2_hw = 1.72, 0.24
-        elif u < 36:
-            frac = (u - 29) / 6.0
-            p2_y = 0.10
-            p2_ztop = 1.72 - frac * 1.36
-            p2_hw = 0.24 + frac * 0.46
-        elif u < 78:
-            p2_y = 0.10
-            p2_ztop, p2_hw = 0.36, 0.70
-        elif u < 86:
-            frac = (u - 77) / 8.0
-            p2_y = 0.10
-            p2_ztop = 0.36 + frac * 1.36
-            p2_hw = 0.70 - frac * 0.46
-        else:
-            p2_y = 0.10 + 0.20 * math.sin((u - 86) * 0.06)
-            p2_ztop, p2_hw = 1.72, 0.24
-        p3_y = -1.15 + 0.45 * math.sin(u * 0.05 + 0.8)
-        p3_x = 3.25 + 0.20 * math.cos(u * 0.045)
-
-        people = [
-            (p1_x, p1_y, 0.05, 1.74, 0.24),
-            (p2_x, p2_y, 0.05, p2_ztop, p2_hw),
-            (p3_x, p3_y, 0.05, 1.66, 0.23),
-        ]
-        for px, py, pz0, pz1, hw in people:
-            c_center = int(round(128 - py / 0.025))
-            c_half = max(6, int(round(hw / 0.025)))
-            r_bot = 123
-            r_top = max(45, int(round(r_bot - (pz1 - pz0) / 0.032)))
-            rr_p, cc_p = np.meshgrid(
-                np.arange(r_top, r_bot + 1, dtype=np.int32),
-                np.arange(c_center - c_half, c_center + c_half + 1, dtype=np.int32),
-                indexing="ij",
-            )
-            frac_z = (r_bot - rr_p).astype(np.float32) / float(max(1, r_bot - r_top))
-            frac_y = ((cc_p - (c_center - c_half)).astype(np.float32) / float(max(1, 2 * c_half))) * 2.0 - 1.0
-            p_wz = pz0 + frac_z * (pz1 - pz0)
-            p_wy = py + frac_y * hw
-            p_wx = px - 0.10 * np.sqrt(np.maximum(0.0, 1.0 - frac_y * frac_y))
-            paint(rr_p.ravel(), cc_p.ravel(), p_wx.ravel(), p_wy.ravel(), p_wz.ravel())
-
-    valid = np.flatnonzero(best_r < 1e8)
-    out = np.empty(len(valid), dtype=HUMAN_CELL_DTYPE)
-    out["cell"] = valid.astype("<u2")
-    out["range_mm"] = np.clip(np.rint(best_r[valid] * 1000.0), 1.0, 65535.0).astype("<u2")
-    out["x"] = pts_x[valid]
-    out["y"] = pts_y[valid]
-    out["z"] = pts_z[valid]
-    return out
-
-
-def generate_synthetic_crowd6_cells(frame_idx, pitch_deg=26.0, sensor_height_m=1.35):
-    """Synthesize a wide 3D room with 6 concurrent people (1 falls & recovers, 1 squats/bends, 4 walk).
-
-    Demonstrates C++17 >=6 concurrent human locking, anti-adhesion separation, and anti-ghost room mapping.
-    """
-    p = math.radians(float(pitch_deg))
-    cp, sp = math.cos(p), math.sin(p)
-
-    def w2s_arr(wx, wy, wz):
-        dz = wz - sensor_height_m
-        sx = cp * wx - sp * dz
-        sy = wy
-        sz = sp * wx + cp * dz
-        return sx, sy, sz
-
-    best_r = np.full(192 * 256, 1e9, dtype=np.float32)
-    pts_x = np.zeros(192 * 256, dtype=np.float32)
-    pts_y = np.zeros(192 * 256, dtype=np.float32)
-    pts_z = np.zeros(192 * 256, dtype=np.float32)
-
-    def paint(rows, cols, wx, wy, wz):
-        sx, sy, sz = w2s_arr(wx, wy, wz)
-        rng = np.sqrt(sx * sx + sy * sy + sz * sz)
-        ok = (rows >= 0) & (rows < 192) & (cols >= 0) & (cols < 256) & (rng >= 0.4) & (rng <= 7.8)
-        if not np.any(ok):
-            return
-        idx = rows[ok] * 256 + cols[ok]
-        r_ok = rng[ok]
-        better = r_ok < best_r[idx]
-        idx_b = idx[better]
-        best_r[idx_b] = r_ok[better]
-        pts_x[idx_b] = sx[ok][better]
-        pts_y[idx_b] = sy[ok][better]
-        pts_z[idx_b] = sz[ok][better]
-
-    # 1. Wide room floor (cols 6..250)
-    rr, cc = np.meshgrid(np.arange(124, 186, dtype=np.int32), np.arange(6, 250, dtype=np.int32), indexing="ij")
-    fx = 1.15 + (186 - rr.ravel()) * 0.078
-    fy = (128 - cc.ravel()) * 0.025
-    fz = np.zeros_like(fx, dtype=np.float32)
-    paint(rr.ravel(), cc.ravel(), fx.astype(np.float32), fy.astype(np.float32), fz)
-
-    # 2. Back wall at x = 5.6 m
-    rr, cc = np.meshgrid(np.arange(20, 126, dtype=np.int32), np.arange(10, 246, dtype=np.int32), indexing="ij")
-    wx = np.full(rr.size, 5.6, dtype=np.float32)
-    wy = (128 - cc.ravel()).astype(np.float32) * 0.025
-    wz = (126 - rr.ravel()).astype(np.float32) * 0.023
-    paint(rr.ravel(), cc.ravel(), wx, wy, wz)
-
-    # 3. Left wall at y = +2.95 m
-    rr, cc = np.meshgrid(np.arange(26, 126, dtype=np.int32), np.arange(4, 14, dtype=np.int32), indexing="ij")
-    wx = (1.8 + (cc.ravel() - 4) * 0.36).astype(np.float32)
-    wy = np.full(rr.size, 2.95, dtype=np.float32)
-    wz = (126 - rr.ravel()).astype(np.float32) * 0.023
-    paint(rr.ravel(), cc.ravel(), wx, wy, wz)
-
-    # 4. Rear furniture counter at x = 4.65 m
-    rr, cc = np.meshgrid(np.arange(92, 126, dtype=np.int32), np.arange(188, 232, dtype=np.int32), indexing="ij")
-    wx = np.full(rr.size, 4.65, dtype=np.float32)
-    wy = (-1.45 - (cc.ravel() - 188) * 0.022).astype(np.float32)
-    wz = ((126 - rr.ravel()) * 0.023).astype(np.float32)
-    paint(rr.ravel(), cc.ravel(), wx, wy, wz)
-
-    # 5. Six distinct well-separated curved 3D people (starting after f15)
-    t = frame_idx % DEMO_CYCLE_FRAMES
-    if t >= 15:
-        u = t - 15
-        # Brisk forward/back walking along depth X inside 6 non-overlapping lateral lanes
-        # so all 6 cross radial depth + horizontal displacement lock gates quickly.
-        p1_x = 3.15 + 0.50 * math.sin(u * 0.10 + 0.0)
-        p1_y = 2.25 + 0.14 * math.sin(u * 0.08 + 0.4)
-
-        # Person 2: left-center lane (walks in u=0..29, falls fast u=30..36, stays down -> FALL_SUSPECTED, recovers u=78..86)
-        p2_y = 1.35
-        if u < 30:
-            p2_x = 3.25 - min(0.70, u * 0.032)
-            p2_ztop, p2_hw = 1.72, 0.21
-        elif u < 36:
-            frac = (u - 29) / 6.0
-            p2_x = 2.55
-            p2_ztop = 1.72 - frac * 1.36
-            p2_hw = 0.21 + frac * 0.34
-        elif u < 78:
-            p2_x = 2.55
-            p2_ztop, p2_hw = 0.36, 0.55
-        elif u < 86:
-            frac = (u - 77) / 8.0
-            p2_x = 2.55
-            p2_ztop = 0.36 + frac * 1.36
-            p2_hw = 0.55 - frac * 0.34
-        else:
-            p2_x = 2.55 + 0.45 * math.sin((u - 86) * 0.10)
-            p2_ztop, p2_hw = 1.72, 0.21
-
-        # Person 3: center-left lane (upright walker)
-        p3_x = 3.10 + 0.52 * math.sin(u * 0.11 + 1.0)
-        p3_y = 0.45 + 0.14 * math.sin(u * 0.09 + 1.3)
-
-        # Person 4: center-right lane (walks in, bends/squats smoothly to 0.90m and rises, non-fall ADL)
-        p4_y = -0.45
-        if u < 40:
-            p4_x = 3.30 - min(0.65, u * 0.030)
-            p4_ztop, p4_hw = 1.68, 0.21
-        elif u < 48:
-            frac = (u - 39) / 8.0
-            p4_x = 2.65
-            p4_ztop, p4_hw = 1.68 - frac * 0.76, 0.21 + frac * 0.07
-        elif u < 66:
-            p4_x = 2.65
-            p4_ztop, p4_hw = 0.92, 0.28
-        elif u < 74:
-            frac = (u - 65) / 8.0
-            p4_x = 2.65
-            p4_ztop, p4_hw = 0.92 + frac * 0.76, 0.28 - frac * 0.07
-        else:
-            p4_x = 2.65 + 0.45 * math.sin((u - 74) * 0.10)
-            p4_ztop, p4_hw = 1.68, 0.21
-
-        # Person 5: right-center lane (upright walker)
-        p5_x = 3.25 + 0.50 * math.sin(u * 0.10 + 2.1)
-        p5_y = -1.35 + 0.14 * math.sin(u * 0.08 + 2.4)
-
-        # Person 6: far right lane (upright walker)
-        p6_x = 2.95 + 0.50 * math.sin(u * 0.11 + 3.0)
-        p6_y = -2.20 + 0.14 * math.sin(u * 0.09 + 0.8)
-
-        people = [
-            (p1_x, p1_y, 0.05, 1.76, 0.21),
-            (p2_x, p2_y, 0.05, p2_ztop, p2_hw),
-            (p3_x, p3_y, 0.05, 1.69, 0.21),
-            (p4_x, p4_y, 0.05, p4_ztop, p4_hw),
-            (p5_x, p5_y, 0.05, 1.64, 0.21),
-            (p6_x, p6_y, 0.05, 1.73, 0.21),
-        ]
-        for px, py, pz0, pz1, hw in people:
-            c_center = int(round(128 - py / 0.025))
-            c_half = max(6, int(round(hw / 0.025)))
-            r_bot = 123
-            r_top = max(45, int(round(r_bot - (pz1 - pz0) / 0.032)))
-            rr_p, cc_p = np.meshgrid(
-                np.arange(r_top, r_bot + 1, dtype=np.int32),
-                np.arange(c_center - c_half, c_center + c_half + 1, dtype=np.int32),
-                indexing="ij",
-            )
-            frac_z = (r_bot - rr_p).astype(np.float32) / float(max(1, r_bot - r_top))
-            frac_y = ((cc_p - (c_center - c_half)).astype(np.float32) / float(max(1, 2 * c_half))) * 2.0 - 1.0
-            p_wz = pz0 + frac_z * (pz1 - pz0)
-            p_wy = py + frac_y * hw
-            p_wx = px - 0.10 * np.sqrt(np.maximum(0.0, 1.0 - frac_y * frac_y))
-            paint(rr_p.ravel(), cc_p.ravel(), p_wx.ravel(), p_wy.ravel(), p_wz.ravel())
-
-    valid = np.flatnonzero(best_r < 1e8)
-    out = np.empty(len(valid), dtype=HUMAN_CELL_DTYPE)
-    out["cell"] = valid.astype("<u2")
-    out["range_mm"] = np.clip(np.rint(best_r[valid] * 1000.0), 1.0, 65535.0).astype("<u2")
-    out["x"] = pts_x[valid]
-    out["y"] = pts_y[valid]
-    out["z"] = pts_z[valid]
-    return out
-
-
-class ShowcaseController:
-    """Single-worker-thread interactive source switcher + causal playback controller."""
-
-    def __init__(
-        self,
-        *,
-        initial_source_id,
-        live_enabled,
-        live_label,
-        live_endpoint,
-        live_topic,
-        sessions_list,
-        grid,
-        tracker,
-        ground_refiner,
-        env_mapper,
-        preview_encoder,
-        hr09_sidecar,
-        hub,
-        slot,
-        hr10_sidecar=None,
-        default_fps=10.0,
-        loop=True,
-        mount_pitch_deg=26.0,
-        mount_roll_deg=0.0,
-    ):
-        self._lock = threading.Lock()
-        self._cond = threading.Condition(self._lock)
-        self._grid = grid
-        self._tracker = tracker
-        self._ground_refiner = ground_refiner
-        self._env_mapper = env_mapper
-        self._preview_encoder = preview_encoder
-        self._hr09_sidecar = hr09_sidecar
-        self._hr10_sidecar = hr10_sidecar
-        self._hub = hub
-        self._slot = slot
-        self._default_fps = max(0.5, float(default_fps))
-        self._loop = bool(loop)
-        self._mount_pitch_deg = float(mount_pitch_deg)
-        self._mount_roll_deg = float(mount_roll_deg)
-
-        self._sources = []
-        self._source_map = {}
-        if live_enabled:
-            live_item = {
-                "source_id": "live",
-                "kind": "foxglove",
-                "title": live_label,
-                "category": "实时雷达",
-                "highlight": "RK3588 实时 Foxglove 点云与 IMU 流 ({})".format(live_topic),
-                "endpoint": live_endpoint,
-                "has_camera": bool(hub._live_camera_url),
-                "frame_count": None,
-                "duration_sec": None,
-            }
-            self._sources.append(live_item)
-            self._source_map["live"] = live_item
-
-        demo3 = {
-            "source_id": "demo",
-            "kind": "demo",
-            "title": "3人同框 · 跌倒恢复与防鬼影房间 (合成)",
-            "category": "多人演示",
-            "highlight": "3人并发锁定：1人急倒+起身恢复，2人走动，0鬼影静态房间建模",
-            "endpoint": "synthetic://3person_room",
-            "has_camera": False,
-            "frame_count": DEMO_CYCLE_FRAMES,
-            "duration_sec": round(DEMO_CYCLE_FRAMES / 10.0, 1),
-        }
-        demo6 = {
-            "source_id": "demo6",
-            "kind": "demo6",
-            "title": "6人并发满载 · 跌倒+蹲起+多轨压测 (合成)",
-            "category": "多人演示",
-            "highlight": "6人同框并发锁定：1人急倒、1人蹲起非跌倒、4人走动",
-            "endpoint": "synthetic://6person_room",
-            "has_camera": False,
-            "frame_count": DEMO_CYCLE_FRAMES,
-            "duration_sec": round(DEMO_CYCLE_FRAMES / 10.0, 1),
-        }
-        for item in (demo3, demo6):
-            self._sources.append(item)
-            self._source_map[item["source_id"]] = item
-
-        for sess in sessions_list:
-            s_item = dict(sess)
-            s_item["kind"] = "session"
-            s_item["endpoint"] = s_item["path"]
-            self._sources.append(s_item)
-            self._source_map[s_item["source_id"]] = s_item
-
-        if initial_source_id not in self._source_map:
-            initial_source_id = self._sources[0]["source_id"]
-
-        self._active_source_id = initial_source_id
-        self._pending_switch_id = None
-        self._paused = False
-        self._speed = 1.0
-        self._step_budget = 0
-        self._pending_seek = None
-        self._frame_idx = 0
-        self._total_frames = self._source_map[initial_source_id].get("frame_count") or 0
-        self._timeline = []
-        self._hub.attach_controller(self)
-
-    def is_live_active(self):
-        with self._lock:
-            return self._active_source_id == "live" and self._pending_switch_id is None
-
-    def sources_payload(self):
-        with self._lock:
-            active_meta = self._source_map.get(self._active_source_id, {})
-            sources_pub = [
-                {
-                    "source_id": s["source_id"],
-                    "sid": s.get("sid"),
-                    "kind": s["kind"],
-                    "title": s["title"],
-                    "category": s["category"],
-                    "highlight": s.get("highlight", ""),
-                    "frame_count": s.get("frame_count"),
-                    "duration_sec": s.get("duration_sec"),
-                    "has_camera": bool(s.get("has_camera")),
-                }
-                for s in self._sources
-            ]
-            playback = None
-            if active_meta.get("kind") in ("session", "demo", "demo6"):
-                playback = {
-                    "source_id": self._active_source_id,
-                    "kind": active_meta.get("kind"),
-                    "sid": active_meta.get("sid"),
-                    "title": active_meta.get("title"),
-                    "frame_idx": self._frame_idx,
-                    "total_frames": self._total_frames,
-                    "paused": self._paused,
-                    "speed": self._speed,
-                    "has_camera": bool(active_meta.get("has_camera")),
-                }
-            return {
-                "ok": True,
-                "switchable": True,
-                "active_source_id": self._active_source_id,
-                "sources": sources_pub,
-                "playback": playback,
-                "hr09_shadow": self._hr09_sidecar.status_summary() if self._hr09_sidecar else None,
-                "hr10_shadow": self._hr10_sidecar.status_summary() if self._hr10_sidecar else None,
-                "live_camera_url": self._hub._live_camera_url,
-            }
-
-    def request_switch(self, source_id):
-        with self._lock:
-            if source_id not in self._source_map:
-                return {"ok": False, "error": "unknown_source_id: {}".format(source_id)}
-            self._pending_switch_id = source_id
-            self._paused = False
-            self._step_budget = 0
-            self._pending_seek = None
-            self._total_frames = int(self._source_map[source_id].get("frame_count") or 0)
-            self._cond.notify_all()
-        if self._slot is not None:
-            self._slot.clear()
-        return {"ok": True, "source_id": source_id, "title": self._source_map[source_id]["title"]}
-
-    def handle_playback(self, req):
-        action = str(req.get("action") or "").strip().lower()
-        with self._lock:
-            active_meta = self._source_map.get(self._active_source_id, {})
-            if active_meta.get("kind") not in ("session", "demo", "demo6"):
-                return {"ok": False, "error": "playback_not_supported_in_live_mode"}
-            if action == "pause":
-                self._paused = True
-            elif action == "resume":
-                self._paused = False
-            elif action == "toggle":
-                self._paused = not self._paused
-            elif action == "step":
-                self._paused = True
-                self._step_budget += 1
-            elif action == "restart":
-                self._pending_seek = 0
-            elif action == "speed":
-                try:
-                    sp = float(req.get("speed", 1.0))
-                except (TypeError, ValueError):
-                    return {"ok": False, "error": "invalid_speed"}
-                if not math.isfinite(sp):
-                    return {"ok": False, "error": "invalid_speed"}
-                self._speed = max(0.25, min(4.0, sp))
-            elif action == "seek":
-                try:
-                    fi = int(req.get("frame_idx", 0))
-                except (TypeError, ValueError):
-                    return {"ok": False, "error": "invalid_frame_idx"}
-                max_i = max(0, self._total_frames - 1) if self._total_frames > 0 else 0
-                self._pending_seek = max(0, min(max_i, fi))
-            else:
-                return {"ok": False, "error": "unknown_playback_action: {}".format(action)}
-            self._cond.notify_all()
-            snap = {
-                "ok": True,
-                "action": action,
-                "paused": self._paused,
-                "speed": self._speed,
-                "frame_idx": self._frame_idx,
-                "total_frames": self._total_frames,
-            }
-        self._hub.broadcast_sources()
-        return snap
-
-    def _reset_pipeline_for_source(self, meta):
-        self._tracker.reset()
-        if self._ground_refiner is not None:
-            self._ground_refiner.reset()
-            n = self._ground_refiner.normal
-            self._tracker.set_world_plane(float(n[0]), float(n[1]), float(n[2]), self._ground_refiner.effective_offset_m)
-        if self._env_mapper is not None:
-            self._env_mapper.set_frozen(False)
-            self._env_mapper.rebuild(plane_sha=None)
-            if meta["kind"] == "foxglove":
-                try:
-                    loaded = self._env_mapper.load()
-                    if loaded and loaded.get("plane") and self._ground_refiner is not None:
-                        if self._ground_refiner.seed_saved_plane(loaded["plane"]):
-                            n = self._ground_refiner.normal
-                            self._tracker.set_world_plane(
-                                float(n[0]), float(n[1]), float(n[2]), self._ground_refiner.effective_offset_m
-                            )
-                            self._env_mapper.bind_plane_sha(
-                                self._ground_refiner.sha256, self._ground_refiner.summary_dict()
-                            )
-                except Exception:
-                    pass
-        if self._hr09_sidecar is not None:
-            self._hr09_sidecar.reset()
-        if self._hr10_sidecar is not None:
-            self._hr10_sidecar.reset()
-
-    def _make_playback_info(self, meta, frame_idx, total_frames):
-        with self._lock:
-            paused = self._paused
-            speed = self._speed
-            tl = list(self._timeline)
-        cam_url = None
-        if meta["kind"] == "session" and meta.get("has_camera"):
-            cam_url = "/api/camera/frame?sid={}&frame={}".format(meta["sid"], int(frame_idx))
-        elif meta["kind"] == "foxglove" and self._hub._live_camera_url:
-            cam_url = self._hub._live_camera_url
-        return {
-            "source_id": meta["source_id"],
-            "kind": meta["kind"],
-            "sid": meta.get("sid"),
-            "title": meta["title"],
-            "category": meta.get("category", ""),
-            "highlight": meta.get("highlight", ""),
-            "frame_idx": int(frame_idx),
-            "total_frames": int(total_frames),
-            "paused": paused,
-            "speed": speed,
-            "has_camera": bool(cam_url),
-            "camera_url": cam_url,
-            "timeline": tl,
-        }
-
-    def run_loop(self, stop_event):
-        """Main single-threaded perception/showcase runner."""
-        while not stop_event.is_set():
-            with self._lock:
-                if self._pending_switch_id is not None:
-                    self._active_source_id = self._pending_switch_id
-                    self._pending_switch_id = None
-                src_id = self._active_source_id
-                meta = self._source_map[src_id]
-                self._frame_idx = 0
-                self._total_frames = int(meta.get("frame_count") or 0)
-                self._timeline = [-1] * self._total_frames if self._total_frames > 0 else []
-
-            self._reset_pipeline_for_source(meta)
-            self._hub.update_source_context(
-                input_mode=meta["kind"],
-                source_label=meta["title"],
-                endpoint=meta["endpoint"],
-                device_updates={
-                    "input_mode": meta["kind"],
-                    "transport": meta["highlight"],
-                },
-            )
-            self._hub.broadcast_sources()
-
-            if meta["kind"] == "foxglove":
-                self._run_live_foxglove(meta, stop_event)
-            elif meta["kind"] == "session":
-                self._run_session(meta, stop_event)
-            else:
-                self._run_synthetic_demo(meta, stop_event)
-
-    def _has_switch_or_stop(self, stop_event):
-        if stop_event.is_set():
-            return True
-        with self._lock:
-            return self._pending_switch_id is not None
-
-    def _wait_if_paused(self, stop_event):
-        """Block while paused unless step, seek, switch, or stop arrives. Returns ('continue'|'seek'|'switch', val)."""
-        with self._lock:
-            while not stop_event.is_set():
-                if self._pending_switch_id is not None:
-                    return ("switch", None)
-                if self._pending_seek is not None:
-                    tgt = self._pending_seek
-                    self._pending_seek = None
-                    return ("seek", tgt)
-                if not self._paused:
-                    return ("continue", None)
-                if self._step_budget > 0:
-                    self._step_budget -= 1
-                    return ("continue", None)
-                self._cond.wait(timeout=0.1)
-        return ("switch", None)
-
-    def _sleep_paced(self, elapsed_s, base_interval_s, stop_event):
-        with self._lock:
-            speed = self._speed
-        target = base_interval_s / max(0.25, speed)
-        rem = target - elapsed_s
-        if rem <= 0:
-            return
-        deadline = time.monotonic() + rem
-        with self._lock:
-            while not stop_event.is_set():
-                if self._pending_switch_id is not None or self._pending_seek is not None:
-                    return
-                if self._paused:
-                    return
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    return
-                self._cond.wait(timeout=min(left, 0.08))
-
-    def _run_live_foxglove(self, meta, stop_event):
-        previous_seq = None
-        prev_stamp_s = None
-        processed = 0
-        seq_gaps = 0
-        self._hub.input_status("waiting", "等待 RK3588 Foxglove 实时流 ({})...".format(meta["endpoint"]))
-        while not self._has_switch_or_stop(stop_event):
-            item = self._slot.take(timeout=0.20)
-            if item is None:
-                continue
-            if self._hub.consume_background_reset():
-                self._tracker.reset()
-                if self._hr09_sidecar is not None:
-                    self._hr09_sidecar.reset()
-                if self._hr10_sidecar is not None:
-                    self._hr10_sidecar.reset()
-                previous_seq = None
-                prev_stamp_s = None
-            if self._hub.consume_env_rebuild() and self._ground_refiner is not None:
-                self._ground_refiner.reset()
-                n = self._ground_refiner.normal
-                self._tracker.set_world_plane(
-                    float(n[0]), float(n[1]), float(n[2]), self._ground_refiner.effective_offset_m
-                )
-            recv_wall_ms, recv_mono_ms, payload = item
-            try:
-                frame, seq, stamp_s, seq_gap, decode_stats = process_cloud_payload(
-                    payload,
-                    self._grid,
-                    self._tracker,
-                    prev_stamp_s=prev_stamp_s,
-                    previous_seq=previous_seq,
-                    recv_wall_ms=recv_wall_ms,
-                    recv_mono_ms=recv_mono_ms,
-                    ground_refiner=self._ground_refiner,
-                    env_mapper=self._env_mapper,
-                    preview_encoder=self._preview_encoder,
-                    hr09_sidecar=self._hr09_sidecar,
-                    hr10_sidecar=self._hr10_sidecar,
-                )
-                previous_seq = seq
-                prev_stamp_s = stamp_s
-                processed += 1
-                if seq_gap:
-                    seq_gaps += 1
-                frame["playback"] = self._make_playback_info(meta, processed, 0)
-                self._hub.record_timings(
-                    total_ms=frame["latency_ms"],
-                    tracker_ms=frame["tracker_ms"],
-                    env_ms=frame["env_ms"],
-                    preview_ms=frame.get("preview_ms"),
-                    hr09_ms=frame.get("hr09_ms"),
-                    hr10_ms=frame.get("hr10_ms"),
-                )
-                self._hub.update_metrics(
-                    received=self._slot.received,
-                    processed=processed,
-                    overwritten=self._slot.overwritten,
-                    seq_gaps=seq_gaps,
-                    last_decode_ms=frame["materialize_ms"],
-                    last_tracker_ms=frame["tracker_ms"],
-                    last_env_ms=frame["env_ms"],
-                    last_preview_ms=frame.get("preview_ms"),
-                    last_hr09_ms=frame.get("hr09_ms"),
-                    last_hr10_ms=frame.get("hr10_ms"),
-                    last_total_ms=frame["latency_ms"],
-                    last_valid_cells=decode_stats["valid_cells"],
-                    last_frame_mono_s=time.monotonic(),
-                )
-                self._hub.publish(frame)
-            except Exception as exc:
-                self._hub.record_error(exc)
-                print("Human S3 live worker error: {}".format(exc), flush=True)
-
-    def _run_session(self, meta, stop_event):
-        if self._grid is None:
-            self._hub.input_status("closed", "未加载 IFW192S 标定表，无法回放实采会话")
-            while not self._has_switch_or_stop(stop_event):
-                stop_event.wait(0.2)
-            return
-
-        session_dir = Path(meta["path"])
-        meta_json = json.loads((session_dir / "meta.json").read_text(encoding="utf-8"))
-        frames = meta_json["frames"]
-        n_frames = len(frames)
-        base_interval = 1.0 / self._default_fps
-
-        with self._lock:
-            self._total_frames = n_frames
-            self._timeline = [-1] * n_frames
-
-        self._hub.input_status("streaming", "只读实采回放: {} ({} 帧)".format(meta["title"], n_frames))
-        processed = 0
-        mm = np.memmap(str(session_dir / "points.bin"), dtype=_SESSION_ROW_DTYPE, mode="r")
-        try:
-            idx = 0
-            prev_t = None
-            while not self._has_switch_or_stop(stop_event):
-                action, seek_tgt = self._wait_if_paused(stop_event)
-                if action == "switch":
-                    return
-                if action == "seek":
-                    if seek_tgt < idx or seek_tgt == 0:
-                        self._reset_pipeline_for_source(meta)
-                        self._hub.clear_history()
-                        prev_t = None
-                        idx = 0
-                        with self._lock:
-                            self._timeline = [-1] * n_frames
-                    # Fast-forward causally to seek_tgt - 1 (skipping PNG encoding on intermediate frames)
-                    while idx < seek_tgt and not self._has_switch_or_stop(stop_event):
-                        fr = frames[idx]
-                        off = int(fr["offset_points"])
-                        cnt = int(fr["count_points"])
-                        seq = int(fr.get("seq", idx))
-                        t_s = float(fr["stamp_sec"]) + float(fr["stamp_nanosec"]) * 1e-9
-                        dt_sec = 0.104 if prev_t is None or t_s <= prev_t else (t_s - prev_t)
-                        prev_t = t_s
-                        rows = mm[off : off + cnt]
-                        cells, dstats = self._grid.encode_xyz_ring(
-                            np.ascontiguousarray(rows["x"], dtype="<f4"),
-                            np.ascontiguousarray(rows["y"], dtype="<f4"),
-                            np.ascontiguousarray(rows["z"], dtype="<f4"),
-                            np.ascontiguousarray(rows["ring"], dtype="<u2"),
-                        )
-                        ff_frame = step_perception_frame(
-                            cells,
-                            self._tracker,
-                            seq=seq,
-                            dt_sec=dt_sec,
-                            decode_ms=0.0,
-                            valid_cells_override=dstats["valid_cells"],
-                            ground_refiner=self._ground_refiner,
-                            env_mapper=self._env_mapper,
-                            preview_encoder=None,
-                            hr09_sidecar=self._hr09_sidecar,
-                            hr10_sidecar=self._hr10_sidecar,
-                            fast_forward=(idx < seek_tgt - 24),
-                            stamp_s=t_s,
-                            calibration_sha=self._grid.sha256,
-                        )
-                        with self._lock:
-                            self._timeline[idx] = _frame_timeline_code(ff_frame)
-                        self._hub.record_history_silent(ff_frame)
-                        idx += 1
-                    if self._has_switch_or_stop(stop_event):
-                        return
-                    self._hub.broadcast_init_snapshot()
-
-                if idx >= n_frames:
-                    if not self._loop:
-                        with self._lock:
-                            self._paused = True
-                        self._hub.broadcast_sources()
-                        continue
-                    self._reset_pipeline_for_source(meta)
-                    self._hub.clear_history()
-                    idx = 0
-                    prev_t = None
-                    with self._lock:
-                        self._timeline = [-1] * n_frames
-
-                if self._hub.consume_background_reset():
-                    self._tracker.reset()
-                    if self._hr09_sidecar is not None:
-                        self._hr09_sidecar.reset()
-                    if self._hr10_sidecar is not None:
-                        self._hr10_sidecar.reset()
-                if self._hub.consume_env_rebuild() and self._ground_refiner is not None:
-                    self._ground_refiner.reset()
-                    n = self._ground_refiner.normal
-                    self._tracker.set_world_plane(
-                        float(n[0]), float(n[1]), float(n[2]), self._ground_refiner.effective_offset_m
-                    )
-
-                t0 = time.perf_counter()
-                fr = frames[idx]
-                off = int(fr["offset_points"])
-                cnt = int(fr["count_points"])
-                seq = int(fr.get("seq", idx))
-                t_s = float(fr["stamp_sec"]) + float(fr["stamp_nanosec"]) * 1e-9
-                dt_sec = 0.104 if prev_t is None or t_s <= prev_t else (t_s - prev_t)
-                prev_t = t_s
-
-                rows = mm[off : off + cnt]
-                cells, dstats = self._grid.encode_xyz_ring(
-                    np.ascontiguousarray(rows["x"], dtype="<f4"),
-                    np.ascontiguousarray(rows["y"], dtype="<f4"),
-                    np.ascontiguousarray(rows["z"], dtype="<f4"),
-                    np.ascontiguousarray(rows["ring"], dtype="<u2"),
-                )
-                decode_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-
-                frame = step_perception_frame(
-                    cells,
-                    self._tracker,
-                    seq=seq,
-                    dt_sec=dt_sec,
-                    decode_ms=decode_ms,
-                    valid_cells_override=dstats["valid_cells"],
-                    ground_refiner=self._ground_refiner,
-                    env_mapper=self._env_mapper,
-                    recv_wall_ms=round(time.time() * 1000.0, 3),
-                    recv_mono_ms=round(time.monotonic() * 1000.0, 3),
-                    preview_encoder=self._preview_encoder,
-                    hr09_sidecar=self._hr09_sidecar,
-                    hr10_sidecar=self._hr10_sidecar,
-                    stamp_s=t_s,
-                    calibration_sha=self._grid.sha256,
-                )
-                with self._lock:
-                    self._frame_idx = idx
-                    self._timeline[idx] = _frame_timeline_code(frame)
-                frame["playback"] = self._make_playback_info(meta, idx, n_frames)
-
-                processed += 1
-                self._hub.record_timings(
-                    total_ms=frame["latency_ms"],
-                    tracker_ms=frame["tracker_ms"],
-                    env_ms=frame["env_ms"],
-                    preview_ms=frame.get("preview_ms"),
-                    hr09_ms=frame.get("hr09_ms"),
-                    hr10_ms=frame.get("hr10_ms"),
-                )
-                self._hub.update_metrics(
-                    received=processed,
-                    processed=processed,
-                    last_decode_ms=decode_ms,
-                    last_tracker_ms=frame["tracker_ms"],
-                    last_env_ms=frame["env_ms"],
-                    last_preview_ms=frame.get("preview_ms"),
-                    last_hr09_ms=frame.get("hr09_ms"),
-                    last_hr10_ms=frame.get("hr10_ms"),
-                    last_total_ms=frame["latency_ms"],
-                    last_valid_cells=dstats["valid_cells"],
-                    last_frame_mono_s=time.monotonic(),
-                )
-                self._hub.publish(frame)
-                idx += 1
-                self._sleep_paced(time.perf_counter() - t0, base_interval, stop_event)
-        finally:
-            del mm
-
-    def _run_synthetic_demo(self, meta, stop_event):
-        gen_fn = generate_synthetic_crowd6_cells if meta["kind"] == "demo6" else generate_synthetic_room_cells
-        base_interval = 1.0 / self._default_fps
-        n_frames = DEMO_CYCLE_FRAMES
-        with self._lock:
-            self._total_frames = n_frames
-            self._timeline = [-1] * n_frames
-
-        self._hub.input_status("streaming", meta["title"])
-        seq = 0
-        idx = 0
-        while not self._has_switch_or_stop(stop_event):
-            action, seek_tgt = self._wait_if_paused(stop_event)
-            if action == "switch":
-                return
-            if action == "seek":
-                if seek_tgt < idx or seek_tgt == 0:
-                    self._reset_pipeline_for_source(meta)
-                    self._hub.clear_history()
-                    idx = 0
-                    with self._lock:
-                        self._timeline = [-1] * n_frames
-                while idx < seek_tgt and not self._has_switch_or_stop(stop_event):
-                    cells = gen_fn(idx, pitch_deg=self._mount_pitch_deg)
-                    ff = step_perception_frame(
-                        cells,
-                        self._tracker,
-                        seq=seq,
-                        dt_sec=0.100,
-                        decode_ms=0.0,
-                        valid_cells_override=len(cells),
-                        ground_refiner=self._ground_refiner,
-                        env_mapper=self._env_mapper,
-                        preview_encoder=None,
-                        hr09_sidecar=self._hr09_sidecar,
-                        hr10_sidecar=self._hr10_sidecar,
-                        fast_forward=(idx < seek_tgt - 24),
-                        stamp_s=seq * 0.100,
-                        calibration_sha=meta["kind"],
-                    )
-                    with self._lock:
-                        self._timeline[idx] = _frame_timeline_code(ff)
-                    self._hub.record_history_silent(ff)
-                    idx += 1
-                    seq += 1
-                if self._has_switch_or_stop(stop_event):
-                    return
-                self._hub.broadcast_init_snapshot()
-
-            if idx >= n_frames:
-                idx = 0
-                with self._lock:
-                    self._timeline = [-1] * n_frames
-
-            if self._hub.consume_background_reset():
-                self._tracker.reset()
-                if self._hr09_sidecar is not None:
-                    self._hr09_sidecar.reset()
-                if self._hr10_sidecar is not None:
-                    self._hr10_sidecar.reset()
-            if self._hub.consume_env_rebuild() and self._ground_refiner is not None:
-                self._ground_refiner.reset()
-                n = self._ground_refiner.normal
-                self._tracker.set_world_plane(
-                    float(n[0]), float(n[1]), float(n[2]), self._ground_refiner.effective_offset_m
-                )
-
-            t0 = time.perf_counter()
-            cells = gen_fn(idx, pitch_deg=self._mount_pitch_deg)
-            gen_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-            frame = step_perception_frame(
-                cells,
-                self._tracker,
-                seq=seq,
-                dt_sec=0.100,
-                decode_ms=gen_ms,
-                valid_cells_override=len(cells),
-                ground_refiner=self._ground_refiner,
-                env_mapper=self._env_mapper,
-                recv_wall_ms=round(time.time() * 1000.0, 3),
-                recv_mono_ms=round(time.monotonic() * 1000.0, 3),
-                preview_encoder=self._preview_encoder,
-                hr09_sidecar=self._hr09_sidecar,
-                hr10_sidecar=self._hr10_sidecar,
-                stamp_s=seq * 0.100,
-                calibration_sha=meta["kind"],
-            )
-            with self._lock:
-                self._frame_idx = idx
-                self._timeline[idx] = _frame_timeline_code(frame)
-            frame["playback"] = self._make_playback_info(meta, idx, n_frames)
-
-            seq += 1
-            idx += 1
-            self._hub.record_timings(
-                total_ms=frame["latency_ms"],
-                tracker_ms=frame["tracker_ms"],
-                env_ms=frame["env_ms"],
-                preview_ms=frame.get("preview_ms"),
-                hr09_ms=frame.get("hr09_ms"),
-                hr10_ms=frame.get("hr10_ms"),
-            )
-            self._hub.update_metrics(
-                received=seq,
-                processed=seq,
-                last_decode_ms=gen_ms,
-                last_tracker_ms=frame["tracker_ms"],
-                last_env_ms=frame["env_ms"],
-                last_preview_ms=frame.get("preview_ms"),
-                last_hr09_ms=frame.get("hr09_ms"),
-                last_hr10_ms=frame.get("hr10_ms"),
-                last_total_ms=frame["latency_ms"],
-                last_valid_cells=len(cells),
-                last_frame_mono_s=time.monotonic(),
-            )
-            self._hub.publish(frame)
-            self._sleep_paced(time.perf_counter() - t0, base_interval, stop_event)
 
 
 def _env_flag(name, default=True):
@@ -2047,7 +913,6 @@ def main(argv=None):
             enabled=(hr10_models_dir is not None and not args.disable_hr10_shadow),
         )
 
-        # Load calibration grid if CSV files exist (required for foxglove and session replay)
         grid = None
         if args.azimuth.is_file() and args.elevation.is_file():
             grid = IFW192SHumanGrid.from_csv(args.azimuth, args.elevation)
@@ -2055,7 +920,6 @@ def main(argv=None):
         elif args.input_mode in ("foxglove", "session"):
             raise FileNotFoundError("Missing IFW192S calibration CSVs: {} / {}".format(args.azimuth, args.elevation))
 
-        # Discover read-only sessions catalog
         sessions_root = args.sessions_dir
         if sessions_root is None and args.session is not None and args.session.parent.is_dir():
             sessions_root = args.session.parent

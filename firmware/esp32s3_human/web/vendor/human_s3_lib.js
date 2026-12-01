@@ -48,6 +48,7 @@
     nonfall_candidate: "非跌倒动作",
     uncertain: "过渡观测中",
     posture_only: "仅瞬时姿态",
+    fov_truncated: "FOV边缘截断保护 (已抑制误锁)",
     unknown: "影子模型未激活",
   };
 
@@ -389,6 +390,231 @@
     return new Int16Array(bytes.buffer, bytes.byteOffset, Math.floor(bytes.byteLength / 2));
   }
 
+  function resolveSemanticDisplay(track, pref) {
+    const mode = pref || "auto";
+    if (!track || typeof track !== "object") {
+      return {
+        primaryLabel: null,
+        primaryConf: null,
+        primaryProbs: null,
+        primaryFallProb: null,
+        primaryFallState: "unknown",
+        primarySource: "geom",
+        hr09: null,
+        hr10: null,
+        consensus: "geom_only",
+        fovGuarded: false,
+      };
+    }
+    const hasHr09 = Boolean(track.hr09_posture_label && track.hr09_posture_label !== "unknown");
+    const hasHr10 = Boolean(track.hr10_posture_label && track.hr10_posture_label !== "unknown");
+    const hr09 = hasHr09
+      ? {
+          label: track.hr09_posture_label,
+          conf: Number.isFinite(track.hr09_posture_confidence) ? track.hr09_posture_confidence : null,
+          probs: track.hr09_posture_probs || null,
+          fallProb: Number.isFinite(track.hr09_fall_event_prob) ? track.hr09_fall_event_prob : null,
+          fallState: track.hr09_fall_candidate_state || "posture_only",
+        }
+      : null;
+    const hr10 = hasHr10
+      ? {
+          label: track.hr10_posture_label,
+          conf: Number.isFinite(track.hr10_posture_confidence) ? track.hr10_posture_confidence : null,
+          probs: track.hr10_posture_probs || null,
+          fallProb: Number.isFinite(track.hr10_fall_event_prob) ? track.hr10_fall_event_prob : null,
+          fallState: track.hr10_fall_candidate_state || "posture_only",
+          action9: track.hr10_action9_label || null,
+        }
+      : null;
+
+    let consensus = track.semantic_consensus || null;
+    if (!consensus) {
+      if (hr09 && hr10) consensus = hr09.label === hr10.label ? "agree" : "conflict";
+      else if (hr10) consensus = "hr10_only";
+      else if (hr09) consensus = "hr09_only";
+      else consensus = "geom_only";
+    }
+
+    let chosen = null;
+    let chosenSource = "geom";
+    if (mode === "geom") {
+      chosen = null;
+      chosenSource = "geom";
+    } else if (mode === "hr10" && hr10) {
+      chosen = hr10;
+      chosenSource = "hr10";
+    } else if (mode === "hr09" && hr09) {
+      chosen = hr09;
+      chosenSource = "hr09";
+    } else {
+      // Auto mode: prefer HR-10 3D skeleton posture when both shadows disagree and HR-10 is confident,
+      // otherwise use whichever shared semantic_label is active (preserving fallback cleanly).
+      if (hr10 && hr09 && hr10.label !== hr09.label && (hr10.conf || 0) >= (hr09.conf || 0)) {
+        chosen = hr10;
+        chosenSource = "hr10";
+      } else if (track.semantic_label && track.semantic_label !== "unknown") {
+        chosen = {
+          label: track.semantic_label,
+          conf: Number.isFinite(track.semantic_confidence) ? track.semantic_confidence : null,
+          probs: track.posture_probs || null,
+          fallProb: Number.isFinite(track.fall_event_prob) ? track.fall_event_prob : null,
+          fallState: track.fall_candidate_state || "posture_only",
+        };
+        chosenSource = track.semantic_source || (hr09 ? "hr09" : "hr10");
+      } else if (hr10) {
+        chosen = hr10;
+        chosenSource = "hr10";
+      } else if (hr09) {
+        chosen = hr09;
+        chosenSource = "hr09";
+      }
+    }
+
+    return {
+      primaryLabel: chosen ? chosen.label : null,
+      primaryConf: chosen ? chosen.conf : null,
+      primaryProbs: chosen ? chosen.probs : null,
+      primaryFallProb: chosen ? chosen.fallProb : null,
+      primaryFallState: chosen ? chosen.fallState : "unknown",
+      primarySource: chosenSource,
+      hr09,
+      hr10,
+      consensus,
+      fovGuarded: Boolean(track.hr10_fov_edge_truncated),
+    };
+  }
+
+  function pickAutoFocusTrackId(tracks, currentSelectedId, userPinnedId, prevSuspectedSet) {
+    const list = Array.isArray(tracks) ? tracks : [];
+    if (list.length === 0) return null;
+    const prevSet = prevSuspectedSet instanceof Set ? prevSuspectedSet : new Set();
+
+    // Auto-focus any newly entering FALL_SUSPECTED track immediately
+    const newlySus = list.find(
+      (t) => t.fall_state === "FALL_SUSPECTED" && !prevSet.has(String(t.id))
+    );
+    if (newlySus) return String(newlySus.id);
+
+    // If user explicitly pinned a track and it's still locked, keep it
+    if (userPinnedId != null) {
+      const pinned = list.find((t) => String(t.id) === String(userPinnedId));
+      if (pinned) return String(pinned.id);
+    }
+
+    // Otherwise prefer any active FALL_SUSPECTED track over upright targets
+    const anySus = list.find((t) => t.fall_state === "FALL_SUSPECTED");
+    if (anySus) return String(anySus.id);
+
+    if (currentSelectedId != null) {
+      const cur = list.find((t) => String(t.id) === String(currentSelectedId));
+      if (cur) return String(cur.id);
+    }
+    const anyFalling = list.find((t) => t.fall_state === "FALLING");
+    if (anyFalling) return String(anyFalling.id);
+    return String(list[0].id);
+  }
+
+  function findAlertFrameInTimeline(timeline, currentIdx, direction) {
+    const tl = Array.isArray(timeline) ? timeline : [];
+    if (tl.length === 0) return null;
+    const cur = Number.isFinite(currentIdx) ? currentIdx : 0;
+    let indices = [];
+    for (let i = 0; i < tl.length; i++) {
+      if (tl[i] >= 3) indices.push(i);
+    }
+    if (indices.length === 0) {
+      for (let i = 0; i < tl.length; i++) {
+        if (tl[i] >= 2) indices.push(i);
+      }
+    }
+    if (indices.length === 0) return null;
+    if (direction === "prev") {
+      for (let i = indices.length - 1; i >= 0; i--) {
+        if (indices[i] < cur) return indices[i];
+      }
+      return indices[indices.length - 1];
+    }
+    for (let i = 0; i < indices.length; i++) {
+      if (indices[i] > cur) return indices[i];
+    }
+    return indices[0];
+  }
+
+  function buildArchitectureViewModel(frame, archData, hr09Status, hr10Status, envStatus, plane) {
+    const f = frame || {};
+    const arch = archData || {};
+    const nodeMap = {};
+    if (Array.isArray(arch.nodes)) {
+      for (let i = 0; i < arch.nodes.length; i++) {
+        nodeMap[arch.nodes[i].id] = arch.nodes[i];
+      }
+    }
+    const stg = f.pipeline_stages || {};
+    const budgetMs = Number(arch.frame_budget_ms) || 100.0;
+    const decodeMs = Number.isFinite(stg.decode_ms) ? stg.decode_ms : (Number(f.materialize_ms) || 0);
+    const trackerMs = Number.isFinite(stg.tracker_ms) ? stg.tracker_ms : (Number(f.tracker_ms) || 0);
+    const envMs = Number.isFinite(stg.env_ms) ? stg.env_ms : (Number(f.env_ms) || 0);
+    const previewMs = Number.isFinite(stg.preview_ms) ? stg.preview_ms : (Number(f.preview_ms) || 0);
+    const hr09Ms = Number.isFinite(stg.hr09_ms) ? stg.hr09_ms : (Number(f.hr09_ms) || 0);
+    const hr10Ms = Number.isFinite(stg.hr10_ms) ? stg.hr10_ms : (Number(f.hr10_ms) || 0);
+    const totalMs = Number.isFinite(stg.total_ms)
+      ? stg.total_ms
+      : (decodeMs + trackerMs + envMs + previewMs + hr09Ms + hr10Ms);
+
+    const locked = Number(f.locked) || 0;
+    const sus = Number(f.fall_suspected) || 0;
+    const hr09On = Boolean(hr09Status && hr09Status.enabled);
+    const hr10On = Boolean(hr10Status && hr10Status.enabled);
+    const envTot = envStatus && envStatus.counts ? (envStatus.counts.total || 0) : 0;
+    const plStage = plane && plane.stage ? plane.stage : "init";
+    const skelCnt = hr10Status && Number.isFinite(hr10Status.active_skeletons) ? hr10Status.active_skeletons : 0;
+
+    function mk(id, fallbackTitle, shortTitle, group, ms, status, sub) {
+      const srv = nodeMap[id] || {};
+      const effMs = Number.isFinite(ms) ? ms : (Number.isFinite(srv.last_ms) ? srv.last_ms : null);
+      return {
+        id,
+        title: srv.title || fallbackTitle,
+        short: srv.short || shortTitle,
+        group,
+        status: status || srv.status || "active",
+        ms: effMs,
+        p50: Number.isFinite(srv.p50_ms) ? srv.p50_ms : null,
+        p95: Number.isFinite(srv.p95_ms) ? srv.p95_ms : null,
+        sharePct: effMs != null && totalMs > 0.01 ? Math.round((effMs / totalMs) * 100) : 0,
+        impl: srv.impl || "",
+        detail: sub || srv.detail || "",
+        sha: srv.model_sha256 || null,
+      };
+    }
+
+    const nodes = [
+      mk("ingest_grid", "IFW192S 球面网格编码", "C++17 LUT", "primary", decodeMs, "active", `${f.valid_cells || 0} 单元`),
+      mk("cpp17_tracker", "C++17 多人追踪与规则链", "主规则链", "primary", trackerMs, sus > 0 ? "alert" : "active", `锁定 ${locked}/12 · 疑似 ${sus}`),
+      mk("ground_env", "静默地平面 + 静态3D环境", "防鬼影房间", "primary", envMs, envStatus && envStatus.converged ? "active" : "warming", `${plStage} · ${envTot}体素`),
+      mk("preview_2d", "2D 深度热图编码", "128×96 PNG", "aux", previewMs, "active", "2× 下采样 Turbo"),
+      mk("hr09_shadow", "HR-09 v2 体素 RF51 影子", "HR-09 影子", "shadow", hr09On ? hr09Ms : 0, hr09On ? "active" : "standby", hr09On ? "只读影子 · confirmed=false" : "已暂停"),
+      mk("hr10_shadow", "HR-10 SKEL15 + 增量 STGCN", "HR-10 3D骨架", "shadow", hr10On ? hr10Ms : 0, hr10On ? "active" : "standby", hr10On ? `${skelCnt} 具骨架 · FOV保护` : "已暂停"),
+      mk("rgb_reference", "RGB 视觉参考通道", "隔离 · 仅对照", "isolated", null, f.playback && f.playback.has_camera ? "active" : "standby", "绝不进入检测/骨架/告警算法"),
+    ];
+
+    return {
+      totalMs,
+      budgetMs,
+      budgetPct: Math.min(999, Math.round((totalMs / budgetMs) * 1000) / 10),
+      maxHz: totalMs > 0.05 ? Math.round((1000 / totalMs) * 10) / 10 : null,
+      nodes,
+      cache: arch.cache || null,
+      contracts: arch.contracts || {
+        confirmed_enabled: false,
+        semantic_truth: "UNKNOWN",
+        real_human_mpjpe_mm: "UNKNOWN",
+        camera_enters_algorithm: false,
+      },
+    };
+  }
+
   return {
     PERSON_PALETTE,
     FALL_STATE_INFO,
@@ -419,5 +645,9 @@
     formatDuration,
     decodeBase64ToBytes,
     decodeInt16Triples,
+    resolveSemanticDisplay,
+    pickAutoFocusTrackId,
+    findAlertFrameInTimeline,
+    buildArchitectureViewModel,
   };
 });

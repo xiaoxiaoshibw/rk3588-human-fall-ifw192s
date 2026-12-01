@@ -60,6 +60,24 @@ def local_body_to_world(local_pts, cx, cy, u_r, u_lat):
     return np.stack((x, y, z), axis=-1).astype(np.float64)
 
 
+def _fast_quantiles(arr_1d, fracs):
+    """Exact linear-interpolation quantiles matching np.percentile (1 sort instead of N dispatch calls)."""
+    s = np.sort(arr_1d)
+    n = len(s)
+    if n == 1:
+        v = float(s[0])
+        return [v for _ in fracs]
+    nm1 = float(n - 1)
+    out = []
+    for f in fracs:
+        pos = f * nm1
+        lo = int(pos)
+        hi = lo + 1 if lo + 1 < n else lo
+        w = pos - lo
+        out.append(float(s[lo]) + w * (float(s[hi]) - float(s[lo])))
+    return out
+
+
 def extract_s2_frame_features(
     points_xyz,
     *,
@@ -86,114 +104,123 @@ def extract_s2_frame_features(
         return zero_map, zero_sum, None, None, (0.0, 0.0, np.array([1.0, 0.0], np.float32), np.array([0.0, 1.0], np.float32))
 
     xyz = pts[:, :3]
-    finite = np.isfinite(xyz).all(axis=1)
-    xyz = xyz[finite]
-    if len(xyz) < 3:
-        zero_map = np.zeros((GRID_CH, GRID_H, GRID_W), dtype=np.float32)
-        zero_sum = np.zeros(SUMMARY_DIM, dtype=np.float32)
-        return zero_map, zero_sum, None, None, (0.0, 0.0, np.array([1.0, 0.0], np.float32), np.array([0.0, 1.0], np.float32))
+    if not np.isfinite(xyz).all():
+        xyz = xyz[np.isfinite(xyz).all(axis=1)]
+        if len(xyz) < 3:
+            zero_map = np.zeros((GRID_CH, GRID_H, GRID_W), dtype=np.float32)
+            zero_sum = np.zeros(SUMMARY_DIM, dtype=np.float32)
+            return zero_map, zero_sum, None, None, (0.0, 0.0, np.array([1.0, 0.0], np.float32), np.array([0.0, 1.0], np.float32))
 
     cx, cy, u_r, u_lat = sensor_centric_frame(xyz)
-    loc = world_to_local_body(xyz, cx, cy, u_r, u_lat)
-    s_lat = loc[:, 0]
-    s_dep = loc[:, 1]
-    z = loc[:, 2]
+    dx = xyz[:, 0] - np.float32(cx)
+    dy = xyz[:, 1] - np.float32(cy)
+    s_lat = dx * u_lat[0] + dy * u_lat[1]
+    s_dep = dx * u_r[0] + dy * u_r[1]
+    z = xyz[:, 2]
 
     # Project onto 48x48 (row=0 -> top Z_MAX_M, row=47 -> floor 0.0; col=0 -> -LAT_HALF_M, col=47 -> +LAT_HALF_M)
-    col = np.floor((s_lat + LAT_HALF_M) / (2.0 * LAT_HALF_M) * GRID_W).astype(np.int32)
-    row = np.floor((1.0 - z / Z_MAX_M) * GRID_H).astype(np.int32)
+    col = np.floor((s_lat + np.float32(LAT_HALF_M)) * np.float32(GRID_W / (2.0 * LAT_HALF_M))).astype(np.int32)
+    row = np.floor((np.float32(1.0) - z * np.float32(1.0 / Z_MAX_M)) * np.float32(GRID_H)).astype(np.int32)
     valid = (col >= 0) & (col < GRID_W) & (row >= 0) & (row < GRID_H)
 
     map5 = np.zeros((5, GRID_H, GRID_W), dtype=np.float32)
     if np.any(valid):
-        rv = row[valid]
-        cv = col[valid]
-        flat = rv * GRID_W + cv
+        flat = row[valid] * GRID_W + col[valid]
         n_cells = GRID_H * GRID_W
 
         cnt = np.bincount(flat, minlength=n_cells).astype(np.float32)
         occ_mask = cnt > 0.0
-        dep_cl = np.clip(s_dep[valid], -1.0, 1.0).astype(np.float32)
-        z_cl = np.clip(z[valid] / Z_MAX_M, 0.0, 1.0).astype(np.float32)
-        lat_cl = np.clip(s_lat[valid] / LAT_HALF_M, -1.0, 1.0).astype(np.float32)
+        dep_cl = np.clip(s_dep[valid], np.float32(-1.0), np.float32(1.0))
+        z_cl = np.clip(z[valid] * np.float32(1.0 / Z_MAX_M), np.float32(0.0), np.float32(1.0))
+        lat_cl = np.clip(s_lat[valid] * np.float32(1.0 / LAT_HALF_M), np.float32(-1.0), np.float32(1.0))
 
         sum_dep = np.bincount(flat, weights=dep_cl, minlength=n_cells).astype(np.float32)
         sum_z = np.bincount(flat, weights=z_cl, minlength=n_cells).astype(np.float32)
         sum_lat = np.bincount(flat, weights=lat_cl, minlength=n_cells).astype(np.float32)
 
-        min_dep = np.full(n_cells, 2.0, dtype=np.float32)
+        min_dep = np.full(n_cells, np.float32(2.0), dtype=np.float32)
         np.minimum.at(min_dep, flat, dep_cl)
-        min_dep = np.where(occ_mask, min_dep, 0.0)
+        min_dep = np.where(occ_mask, min_dep, np.float32(0.0))
 
-        inv_cnt = np.where(occ_mask, 1.0 / np.maximum(cnt, 1.0), 0.0)
-        map5[0] = np.clip(cnt / 3.0, 0.0, 1.0).reshape(GRID_H, GRID_W)
+        inv_cnt = np.where(occ_mask, np.float32(1.0) / np.maximum(cnt, np.float32(1.0)), np.float32(0.0))
+        map5[0] = np.clip(cnt * np.float32(1.0 / 3.0), np.float32(0.0), np.float32(1.0)).reshape(GRID_H, GRID_W)
         map5[1] = min_dep.reshape(GRID_H, GRID_W)
         map5[2] = (sum_dep * inv_cnt).reshape(GRID_H, GRID_W)
         map5[3] = (sum_z * inv_cnt).reshape(GRID_H, GRID_W)
         map5[4] = (sum_lat * inv_cnt).reshape(GRID_H, GRID_W)
 
-    feat_map = np.zeros((GRID_CH, GRID_H, GRID_W), dtype=np.float32)
+    feat_map = np.empty((GRID_CH, GRID_H, GRID_W), dtype=np.float32)
     feat_map[:5] = map5
     if include_deltas and prev_map5 is not None:
-        feat_map[5] = np.clip(map5[3] - prev_map5[3], -1.0, 1.0)
-        feat_map[6] = np.clip(map5[1] - prev_map5[1], -1.0, 1.0)
+        feat_map[5] = np.clip(map5[3] - prev_map5[3], np.float32(-1.0), np.float32(1.0))
+        feat_map[6] = np.clip(map5[1] - prev_map5[1], np.float32(-1.0), np.float32(1.0))
+    else:
+        feat_map[5:] = np.float32(0.0)
 
     # Compact 18-dim position-invariant body geometry + inter-frame body change summary
-    z_q = np.percentile(z, [5, 25, 50, 75, 95]).astype(np.float32)
-    lat_span = float(np.percentile(s_lat, 95) - np.percentile(s_lat, 5))
-    dep_span = float(np.percentile(s_dep, 95) - np.percentile(s_dep, 5))
-    z_span = float(z_q[4] - z_q[0])
+    z_q0, z_q1, z_q2, z_q3, z_q4 = _fast_quantiles(z, (0.05, 0.25, 0.50, 0.75, 0.95))
+    l05, l95 = _fast_quantiles(s_lat, (0.05, 0.95))
+    d05, d95 = _fast_quantiles(s_dep, (0.05, 0.95))
+    lat_span = l95 - l05
+    dep_span = d95 - d05
+    z_span = z_q4 - z_q0
     aspect = z_span / max(max(lat_span, dep_span), 0.18)
 
-    # Upper-vs-lower depth & lateral lean (captures forward/backward bend & fall direction!)
-    upper = z >= float(z_q[2])
-    lower = z < float(z_q[2])
-    lean_dep = float(np.mean(s_dep[upper]) - np.mean(s_dep[lower])) if (np.any(upper) and np.any(lower)) else 0.0
-    lean_lat = float(np.mean(s_lat[upper]) - np.mean(s_lat[lower])) if (np.any(upper) and np.any(lower)) else 0.0
+    upper = z >= z_q2
+    lower = ~upper
+    if np.any(upper) and np.any(lower):
+        lean_dep = float(np.mean(s_dep[upper])) - float(np.mean(s_dep[lower]))
+        lean_lat = float(np.mean(s_lat[upper])) - float(np.mean(s_lat[lower]))
+    else:
+        lean_dep = 0.0
+        lean_lat = 0.0
 
-    # Local PCA eigenvalues & verticality
-    centered = loc - np.mean(loc, axis=0, keepdims=True)
-    cov = (centered.T @ centered) / max(1, len(loc) - 1)
-    eigvals, eigvecs = np.linalg.eigh(cov.astype(np.float64))
-    eigvals = np.maximum(eigvals, 1e-8)
-    v_maj = eigvecs[:, 2]
-    pca_vert = abs(float(v_maj[2]))
-    pca_lin = float((eigvals[2] - eigvals[1]) / max(eigvals[2], 1e-6))
+    # Local PCA eigenvalues & verticality (direct 3x3 covariance without stack copy)
+    n_pts = len(z)
+    cl = s_lat - np.float32(np.mean(s_lat))
+    cd = s_dep - np.float32(np.mean(s_dep))
+    cz = z - np.float32(np.mean(z))
+    inv_nm1 = 1.0 / max(1, n_pts - 1)
+    c00 = float(np.dot(cl, cl)) * inv_nm1
+    c01 = float(np.dot(cl, cd)) * inv_nm1
+    c02 = float(np.dot(cl, cz)) * inv_nm1
+    c11 = float(np.dot(cd, cd)) * inv_nm1
+    c12 = float(np.dot(cd, cz)) * inv_nm1
+    c22 = float(np.dot(cz, cz)) * inv_nm1
+    cov = np.array([[c00, c01, c02], [c01, c11, c12], [c02, c12, c22]], dtype=np.float64)
+    eigvals, eigvecs = np.linalg.eigh(cov)
+    ev1 = max(float(eigvals[1]), 1e-8)
+    ev2 = max(float(eigvals[2]), 1e-8)
+    pca_vert = abs(float(eigvecs[2, 2]))
+    pca_lin = (ev2 - ev1) / max(ev2, 1e-6)
 
-    cur_stats = np.array([
-        float(z_q[4]),
-        float(z_q[2]),
-        float(cx),
-        float(cy),
-        float(lean_dep),
-    ], dtype=np.float32)
+    cur_stats = np.array([z_q4, z_q2, cx, cy, lean_dep], dtype=np.float32)
 
     if include_deltas and prev_stats is not None:
-        dz95 = float(np.clip(cur_stats[0] - prev_stats[0], -1.0, 1.0))
-        dz50 = float(np.clip(cur_stats[1] - prev_stats[1], -1.0, 1.0))
-        # Radial/lateral horizontal shift (position-invariant velocity!)
-        dx_m = float(cur_stats[2] - prev_stats[2])
-        dy_m = float(cur_stats[3] - prev_stats[3])
-        dr_step = float(np.clip(dx_m * float(u_r[0]) + dy_m * float(u_r[1]), -0.6, 0.6))
-        dlat_step = float(np.clip(dx_m * float(u_lat[0]) + dy_m * float(u_lat[1]), -0.6, 0.6))
+        dz95 = max(-1.0, min(1.0, z_q4 - float(prev_stats[0])))
+        dz50 = max(-1.0, min(1.0, z_q2 - float(prev_stats[1])))
+        dx_m = cx - float(prev_stats[2])
+        dy_m = cy - float(prev_stats[3])
+        dr_step = max(-0.6, min(0.6, dx_m * float(u_r[0]) + dy_m * float(u_r[1])))
+        dlat_step = max(-0.6, min(0.6, dx_m * float(u_lat[0]) + dy_m * float(u_lat[1])))
     else:
         dz95 = dz50 = dr_step = dlat_step = 0.0
 
     summary = np.array([
-        z_q[0] / 2.2,
-        z_q[1] / 2.2,
-        z_q[2] / 2.2,
-        z_q[3] / 2.2,
-        z_q[4] / 2.2,
-        np.clip(lat_span / 2.0, 0.0, 1.5),
-        np.clip(dep_span / 2.0, 0.0, 1.5),
-        np.clip(aspect / 4.0, 0.0, 2.0),
-        np.clip(lean_dep, -1.0, 1.0),
-        np.clip(lean_lat, -1.0, 1.0),
+        z_q0 / 2.2,
+        z_q1 / 2.2,
+        z_q2 / 2.2,
+        z_q3 / 2.2,
+        z_q4 / 2.2,
+        max(0.0, min(1.5, lat_span * 0.5)),
+        max(0.0, min(1.5, dep_span * 0.5)),
+        max(0.0, min(2.0, aspect * 0.25)),
+        max(-1.0, min(1.0, lean_dep)),
+        max(-1.0, min(1.0, lean_lat)),
         pca_vert,
         pca_lin,
-        math.log1p(float(len(loc))) / 7.0,
-        float(height_hint_m) / 2.0,
+        math.log1p(float(n_pts)) / 7.0,
+        float(height_hint_m) * 0.5,
         dz95,
         dz50,
         dr_step,
