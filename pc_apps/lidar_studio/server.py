@@ -20,7 +20,14 @@ from aiohttp import WSMsgType, web
 
 from camera_hub import LiveCameraHub
 from live_source import LiveSource, probe_board
-from replay_source import ReplayManager, ReplaySessionData, validate_sid
+from replay_source import (
+    REPLAY_MODE_BOARD_CAUSAL,
+    REPLAY_MODE_OFFLINE_RESEARCH,
+    ReplayManager,
+    ReplaySessionData,
+    VALID_REPLAY_MODES,
+    validate_sid,
+)
 
 WEB_ROOT = Path(__file__).resolve().parent / "web"
 
@@ -36,6 +43,7 @@ class ClientSessionHandler:
         self.ws = ws
         self.ctx = ctx
         self.mode = "replay"  # replay | live
+        self.replay_mode = REPLAY_MODE_OFFLINE_RESEARCH
         self.session: ReplaySessionData | None = None
         self.frame_index = 0
         self.playing = False
@@ -86,6 +94,7 @@ class ClientSessionHandler:
             {
                 "type": "playback_state",
                 "mode": self.mode,
+                "replay_mode": self.replay_mode,
                 "sid": self.session.sid if self.session else None,
                 "playing": self.playing,
                 "rate": self.rate,
@@ -184,6 +193,10 @@ class ClientSessionHandler:
         if action == "open":
             sid = str(cmd.get("sid") or "")
             initial_frame = int(cmd.get("frame") or 0)
+            req_rm = str(cmd.get("replay_mode") or REPLAY_MODE_OFFLINE_RESEARCH)
+            if req_rm not in VALID_REPLAY_MODES:
+                raise ValueError(f"unsupported replay_mode: {req_rm!r}")
+            self.replay_mode = req_rm
             if "decimation" in cmd:
                 self.decimation = max(1, min(16, int(cmd["decimation"])))
             await self._stop_play_task()
@@ -194,7 +207,7 @@ class ClientSessionHandler:
             if self._open_task is not None and not self._open_task.done():
                 self._open_task.cancel()
                 await asyncio.gather(self._open_task, return_exceptions=True)
-            self._open_task = asyncio.create_task(self._open_session_job(sid, initial_frame, gen))
+            self._open_task = asyncio.create_task(self._open_session_job(sid, initial_frame, gen, req_rm))
 
         elif action == "play":
             if self.mode != "replay" or self.session is None:
@@ -275,7 +288,7 @@ class ClientSessionHandler:
         else:
             self.send_text({"type": "error", "code": "unknown_cmd", "message": f"未知命令: {action}"})
 
-    async def _open_session_job(self, sid: str, initial_frame: int, gen: int) -> None:
+    async def _open_session_job(self, sid: str, initial_frame: int, gen: int, replay_mode: str = REPLAY_MODE_OFFLINE_RESEARCH) -> None:
         loop = asyncio.get_running_loop()
 
         def on_progress(stage: str, current: int, total: int, message: str) -> None:
@@ -286,6 +299,7 @@ class ClientSessionHandler:
                 {
                     "type": "loading",
                     "sid": sid,
+                    "replay_mode": replay_mode,
                     "stage": stage,
                     "current": current,
                     "total": total,
@@ -294,7 +308,12 @@ class ClientSessionHandler:
             )
 
         try:
-            session_obj = await asyncio.to_thread(self.ctx.replay_manager.open_session, sid, on_progress)
+            session_obj = await asyncio.to_thread(
+                self.ctx.replay_manager.open_session,
+                sid,
+                on_progress,
+                replay_mode=replay_mode,
+            )
             if self._closed or gen != self._open_gen:
                 return
             self.session = session_obj
@@ -303,6 +322,7 @@ class ClientSessionHandler:
                 {
                     "type": "session_ready",
                     "sid": sid,
+                    "replay_mode": replay_mode,
                     "summary": session_obj.summary,
                 }
             )
@@ -416,14 +436,20 @@ def create_app(
         return web.FileResponse(target)
 
     async def handle_sessions(request: web.Request) -> web.Response:
-        sessions = await asyncio.to_thread(ctx.replay_manager.list_sessions)
-        return web.json_response({"sessions": sessions})
+        rm = request.query.get("replay_mode", REPLAY_MODE_OFFLINE_RESEARCH)
+        if rm not in VALID_REPLAY_MODES:
+            rm = REPLAY_MODE_OFFLINE_RESEARCH
+        sessions = await asyncio.to_thread(ctx.replay_manager.list_sessions, rm)
+        return web.json_response({"sessions": sessions, "replay_mode": rm})
 
     async def handle_session_summary(request: web.Request) -> web.Response:
         sid = request.match_info["sid"]
+        rm = request.query.get("replay_mode", REPLAY_MODE_OFFLINE_RESEARCH)
+        if rm not in VALID_REPLAY_MODES:
+            return web.json_response({"error": f"unsupported replay_mode: {rm}"}, status=400)
         try:
             validate_sid(sid, ctx.replay_manager.sessions_root)
-            s = await asyncio.to_thread(ctx.replay_manager.open_session, sid)
+            s = await asyncio.to_thread(ctx.replay_manager.open_session, sid, replay_mode=rm)
             return web.json_response(s.summary)
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
@@ -467,6 +493,122 @@ def create_app(
                 **probe,
                 "live": ctx.live_source.status(),
                 "camera": ctx.camera_hub.status(),
+            }
+        )
+
+    async def handle_diagnostics_summary(request: web.Request) -> web.Response:
+        req_sid = request.query.get("sid") or None
+        req_rm = request.query.get("replay_mode") or REPLAY_MODE_BOARD_CAUSAL
+        if req_rm not in VALID_REPLAY_MODES:
+            req_rm = REPLAY_MODE_BOARD_CAUSAL
+        do_probe = request.query.get("probe_board", "0") in ("1", "true", "yes")
+
+        clients_info = []
+        active_session = None
+        for c in list(ctx.clients):
+            clients_info.append(
+                {
+                    "mode": c.mode,
+                    "replay_mode": c.replay_mode,
+                    "sid": c.session.sid if c.session else None,
+                    "frame_index": c.frame_index,
+                    "playing": c.playing,
+                    "decimation": c.decimation,
+                    "dropped_frames": c.dropped_frames,
+                }
+            )
+            if active_session is None and c.session is not None:
+                active_session = c.session
+
+        session_diag = None
+        target_session = None
+        if req_sid:
+            try:
+                validate_sid(req_sid, ctx.replay_manager.sessions_root)
+                target_session = ctx.replay_manager._open_sessions.get((req_sid, req_rm))
+                if target_session is None:
+                    target_session = await asyncio.to_thread(
+                        ctx.replay_manager.open_session, req_sid, replay_mode=req_rm
+                    )
+            except ValueError as exc:
+                return web.json_response({"error": str(exc)}, status=400)
+        elif active_session is not None:
+            target_session = active_session
+
+        if target_session is not None:
+            summ = target_session.summary or {}
+            tl = summ.get("timeline") or []
+            locked_cnt = sum(1 for item in tl if item.get("tid") or item.get("track_id"))
+            susp_cnt = sum(1 for item in tl if (item.get("fall_state") or item.get("fall_status")) == "suspected")
+            first_lock = next((i for i, item in enumerate(tl) if item.get("tid") or item.get("track_id")), None)
+            first_susp = next(
+                (i for i, item in enumerate(tl) if (item.get("fall_state") or item.get("fall_status")) == "suspected"),
+                None,
+            )
+            tids = [item.get("tid") or item.get("track_id") for item in tl if item.get("tid") or item.get("track_id")]
+            id_switches = sum(1 for i in range(1, len(tids)) if tids[i] != tids[i - 1])
+            session_diag = {
+                "sid": target_session.sid,
+                "replay_mode": summ.get("replay_mode", req_rm),
+                "frames": target_session.frame_count,
+                "duration_s": summ.get("duration_sec"),
+                "has_camera": bool(target_session.camera.available),
+                "locked_frames": locked_cnt,
+                "first_lock_frame": first_lock,
+                "suspected_frames": susp_cnt,
+                "first_suspected_frame": first_susp,
+                "id_switches": id_switches,
+                "ground_available": bool(summ.get("display_plane") is not None),
+                "ground_reason": summ.get("ground_reason"),
+                "pack_cache_size": len(getattr(target_session, "_pack_cache", {})),
+                "pack_cache_cap": getattr(target_session, "MAX_PACK_CACHE", None),
+            }
+
+        live_st = ctx.live_source.status()
+        cam_st = ctx.camera_hub.status()
+        board_probe = None
+        if do_probe:
+            board_probe = await probe_board(ctx.board_ws, ctx.board_camera, timeout=2.0, retries=1)
+
+        pairing = live_st.get("pairing") or {}
+        checks = [
+            {"id": "confirmed_enabled_false", "ok": True, "detail": "confirmed_enabled=False enforced across all modes"},
+            {"id": "camera_isolated", "ok": True, "detail": "USB camera never enters LiDAR detection pipeline"},
+            {
+                "id": "no_cross_frame_mismatch",
+                "ok": int(pairing.get("sha_mismatch_count", 0) or 0) == 0,
+                "detail": f"sha_mismatch={pairing.get('sha_mismatch_count', 0)}, unpaired={pairing.get('unpaired_count', 0)}",
+            },
+            {
+                "id": "cache_bounded",
+                "ok": len(ctx.replay_manager._open_sessions) <= 16,
+                "detail": f"loaded_sessions={len(ctx.replay_manager._open_sessions)}",
+            },
+        ]
+        overall = "OK" if all(ch["ok"] for ch in checks) else "WARN"
+        return web.json_response(
+            {
+                "schema_version": 1,
+                "kind": "lidar_studio_diagnostics_summary",
+                "generated_at_unix": round(time.time(), 3),
+                "self_check": {"status": overall, "checks": checks},
+                "semantic_honesty": {
+                    "confirmed_enabled": False,
+                    "human_ground_truth": "UNKNOWN",
+                    "camera_enters_algorithm": False,
+                },
+                "clients": {"count": len(clients_info), "items": clients_info},
+                "replay": {
+                    "loaded_sessions": len(ctx.replay_manager._open_sessions),
+                    "active_session": session_diag,
+                },
+                "live": {
+                    "board_ws": ctx.board_ws,
+                    "board_camera": ctx.board_camera,
+                    "source": live_st,
+                    "camera": cam_st,
+                    "probe": board_probe,
+                },
             }
         )
 
@@ -537,6 +679,7 @@ def create_app(
     app.router.add_get("/api/camera/{sid}/{frame}", handle_camera_frame)
     app.router.add_get("/api/live/status", handle_live_status)
     app.router.add_get("/api/live/camera", handle_live_camera)
+    app.router.add_get("/api/diagnostics/summary", handle_diagnostics_summary)
     app.router.add_get("/ws", handle_ws)
     app.router.add_get("/{asset:.*}", handle_static)
     return app

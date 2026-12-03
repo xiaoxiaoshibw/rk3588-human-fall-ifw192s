@@ -1,0 +1,36 @@
+# Systemd supervision template for RK3588 immutable human-fall recognition service.
+# Read-only consumer of /innolidar_points & /inno_imu; sole publisher of /single_target_live/state.
+# Does NOT manage inno_lidar_node, foxglove_bridge, capture_server, or network configuration.
+
+[Unit]
+Description=IFW192S Human & Fall Recognition Service (Immutable Bundle, Read-Only)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=ROS_MASTER_URI=http://127.0.0.1:11311
+Environment=ROS_IP=127.0.0.1
+Environment=HUMAN_FALL_BUNDLE_DIR=/home/wel/.local/opt/lidar-rk3588/releases/ACTIVE_RELEASE_ID/bundle
+Environment=HUMAN_FALL_RELEASE_ID=ACTIVE_RELEASE_ID
+Environment=HUMAN_FALL_MOUNT_PITCH_DEG=26.0
+Environment=HUMAN_FALL_MOUNT_ROLL_DEG=0.0
+CPUAffinity=4 5
+MemoryMax=1536M
+OOMPolicy=kill
+
+# Verify immutable MANIFEST SHA256 + Python 3.8 AST before starting
+ExecStartPre=/usr/bin/python3 -B ${HUMAN_FALL_BUNDLE_DIR}/src/human_fall_detection/scripts/range_service_healthcheck.py --check-bundle ${HUMAN_FALL_BUNDLE_DIR}
+
+ExecStart=/bin/bash -lc 'source /opt/ros/noetic/setup.bash && exec python3 -u -B ${HUMAN_FALL_BUNDLE_DIR}/src/human_fall_detection/scripts/range_service_node.py --config ${HUMAN_FALL_BUNDLE_DIR}/src/human_fall_detection/config/range_service_v1.json --release-id ${HUMAN_FALL_RELEASE_ID} --instant-start --mount-pitch-deg ${HUMAN_FALL_MOUNT_PITCH_DEG} --mount-roll-deg ${HUMAN_FALL_MOUNT_ROLL_DEG}'
+
+Restart=on-failure
+RestartSec=3s
+StartLimitIntervalSec=120s
+StartLimitBurst=5
+TimeoutStopSec=10s
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

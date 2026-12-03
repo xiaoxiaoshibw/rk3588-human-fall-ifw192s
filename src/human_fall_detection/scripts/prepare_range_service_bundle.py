@@ -16,6 +16,8 @@ def build(root, output):
             raise ValueError('bundle output must be outside data/captures')
     names = [p.relative_to(root).as_posix() for p in (root/'src/human_fall_detection/core').rglob('*.py')]
     names += ['src/human_fall_detection/scripts/range_service_node.py',
+              'src/human_fall_detection/scripts/range_service_healthcheck.py',
+              'src/human_fall_detection/scripts/deploy_and_verify_release.py',
               'src/human_fall_detection/scripts/sensor_health.py',
               'src/human_fall_detection/config/range_service_v1.json',
               'src/human_fall_detection/launch/range_service.launch',

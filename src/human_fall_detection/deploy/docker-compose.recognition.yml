@@ -1,0 +1,48 @@
+# Docker Compose supervision template for RK3588 isolated human-fall recognition container.
+# Preserves slam-localization (driver + foxglove + capture) completely untouched.
+# Switch release by updating HUMAN_FALL_BUNDLE_HOST_DIR to another immutable release directory.
+
+services:
+  lidar-human-fall:
+    container_name: lidar-human-fall
+    image: lidar-human-fall:latest
+    network_mode: host
+    cpuset: "${HUMAN_FALL_CPUSET:-4,5}"
+    mem_limit: "${HUMAN_FALL_MEM_LIMIT:-1536m}"
+    restart: unless-stopped
+    environment:
+      ROS_MASTER_URI: ${ROS_MASTER_URI:-http://127.0.0.1:11311}
+      ROS_IP: ${ROS_IP:-127.0.0.1}
+      HUMAN_FALL_BUNDLE_DIR: /opt/lidar-human-fall/bundle
+      HUMAN_FALL_MODE: ${HUMAN_FALL_MODE:-instant_start}
+      HUMAN_FALL_MOUNT_PITCH_DEG: ${HUMAN_FALL_MOUNT_PITCH_DEG:-26.0}
+      HUMAN_FALL_MOUNT_ROLL_DEG: ${HUMAN_FALL_MOUNT_ROLL_DEG:-0.0}
+      HUMAN_FALL_DISABLE_IMU: ${HUMAN_FALL_DISABLE_IMU:-0}
+      HUMAN_FALL_PHYSICAL_V1: ${HUMAN_FALL_PHYSICAL_V1:-0}
+      HUMAN_FALL_SINGLE_PERSON_LOCK: ${HUMAN_FALL_SINGLE_PERSON_LOCK:-0}
+      HUMAN_FALL_DIAGNOSTICS: ${HUMAN_FALL_DIAGNOSTICS:-0}
+      ROS_MASTER_WAIT_SEC: ${ROS_MASTER_WAIT_SEC:-60}
+    volumes:
+      - ${HUMAN_FALL_BUNDLE_HOST_DIR}:/opt/lidar-human-fall/bundle:ro
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-B",
+          "/opt/lidar-human-fall/bundle/src/human_fall_detection/scripts/range_service_healthcheck.py",
+          "--check-ros",
+          "--timeout",
+          "3.0",
+          "--max-compute-ms",
+          "75.0"
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
