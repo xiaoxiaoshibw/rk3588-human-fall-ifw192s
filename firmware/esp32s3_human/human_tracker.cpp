@@ -8,13 +8,13 @@ namespace human_s3 {
 
 namespace {
 
-constexpr uint8_t kFlagFgSeed = 1u << 0;
+constexpr uint8_t kFlagFgSeed = kCellFlagFgSeed;
 constexpr uint8_t kFlagVisited = 1u << 1;
-constexpr uint8_t kFlagMotion = 1u << 2;
-constexpr uint8_t kFlagCandidate = 1u << 3;
+constexpr uint8_t kFlagMotion = kCellFlagMotion;
+constexpr uint8_t kFlagCandidate = kCellFlagMeasuredMatch;
 // High nibble: previous owning track slot + 1, or current candidate index
 // once that measured cell has been assigned by BFS.
-constexpr int kOwnerShift = 4;
+constexpr int kOwnerShift = kCellOwnerShift;
 constexpr uint8_t kOwnerMask = 0xf0;
 constexpr int kShortMissFrames = 2;
 
@@ -49,6 +49,60 @@ inline int abs_diff_u16(uint16_t a, uint16_t b) {
     return a >= b ? static_cast<int>(a - b) : static_cast<int>(b - a);
 }
 
+// Closed-form Jacobi eigensolver for a 3x3 symmetric covariance matrix (zero heap).
+// Returns smallest eigenvalue >= 0 and stores corresponding unit eigenvector in out_normal.
+inline float min_eigen_sym3(float m00, float m01, float m02, float m11, float m12, float m22,
+                            Vec3f& out_normal) {
+    float a[3][3] = {
+        {m00, m01, m02},
+        {m01, m11, m12},
+        {m02, m12, m22},
+    };
+    float v[3][3] = {
+        {1.0f, 0.0f, 0.0f},
+        {0.0f, 1.0f, 0.0f},
+        {0.0f, 0.0f, 1.0f},
+    };
+    for (int iter = 0; iter < 15; ++iter) {
+        int p = 0, q = 1;
+        float max_off = std::fabs(a[0][1]);
+        if (std::fabs(a[0][2]) > max_off) { max_off = std::fabs(a[0][2]); p = 0; q = 2; }
+        if (std::fabs(a[1][2]) > max_off) { max_off = std::fabs(a[1][2]); p = 1; q = 2; }
+        if (max_off < 1e-10f) break;
+
+        const float apq = a[p][q];
+        const float tau = (a[q][q] - a[p][p]) / (2.0f * apq);
+        const float t = (tau >= 0.0f ? 1.0f : -1.0f) / (std::fabs(tau) + std::sqrt(1.0f + tau * tau));
+        const float c = 1.0f / std::sqrt(1.0f + t * t);
+        const float s = t * c;
+
+        const float app = a[p][p];
+        const float aqq = a[q][q];
+        a[p][p] = app - t * apq;
+        a[q][q] = aqq + t * apq;
+        a[p][q] = 0.0f;
+        a[q][p] = 0.0f;
+
+        const int r = 3 - p - q;
+        const float arp = a[r][p];
+        const float arq = a[r][q];
+        a[r][p] = a[p][r] = c * arp - s * arq;
+        a[r][q] = a[q][r] = s * arp + c * arq;
+
+        for (int k = 0; k < 3; ++k) {
+            const float vkp = v[k][p];
+            const float vkq = v[k][q];
+            v[k][p] = c * vkp - s * vkq;
+            v[k][q] = s * vkp + c * vkq;
+        }
+    }
+    int min_idx = 0;
+    if (a[1][1] < a[min_idx][min_idx]) min_idx = 1;
+    if (a[2][2] < a[min_idx][min_idx]) min_idx = 2;
+    out_normal = normalize3({v[0][min_idx], v[1][min_idx], v[2][min_idx]});
+    return a[min_idx][min_idx] > 0.0f ? a[min_idx][min_idx] : 0.0f;
+}
+
 }  // namespace
 
 Vec3f Config::gravity_up_from_pitch_roll(float pitch_deg, float roll_deg) {
@@ -81,13 +135,55 @@ const char* fall_reason_name(FallReason reason) {
 
 HumanTracker::HumanTracker(const Workspace& ws, const Config& cfg)
     : ws_(ws), cfg_(cfg) {
-    set_gravity_up(cfg_.gravity_up);
+    g_up_ = normalize3(cfg_.gravity_up);
+    rebuild_basis();
     reset();
 }
 
 void HumanTracker::set_gravity_up(Vec3f gravity_up) {
-    g_up_ = normalize3(gravity_up);
-    rebuild_basis();
+    const Vec3f new_g = normalize3(gravity_up);
+    if (dot3(new_g, g_up_) > 1.0f - 1e-7f) {
+        return;
+    }
+    const Vec3f old_g = g_up_;
+    const Vec3f ref = (std::fabs(new_g.x) < 0.8f) ? Vec3f{1.0f, 0.0f, 0.0f}
+                                                  : Vec3f{0.0f, 1.0f, 0.0f};
+    const Vec3f new_v = normalize3(cross3(new_g, ref));
+    const Vec3f new_u = normalize3(cross3(new_v, new_g));
+    const Vec3f delta_g = {new_g.x - old_g.x, new_g.y - old_g.y, new_g.z - old_g.z};
+
+    for (int t = 0; t < kMaxTracks; ++t) {
+        Track& tr = tracks_[t];
+        if (!tr.active) continue;
+        const float dh = dot3(tr.center, delta_g);
+        const float new_cu = dot3(tr.center, new_u);
+        const float new_cv = dot3(tr.center, new_v);
+        const float du = new_cu - tr.cu;
+        const float dv = new_cv - tr.cv;
+        tr.cu = new_cu;
+        tr.cv = new_cv;
+        tr.ch += dh;
+        tr.start_cu += du;
+        tr.start_cv += dv;
+        tr.motion.origin.x += du;
+        tr.motion.origin.y += dv;
+        if (!tr.locked_human) {
+            tr.motion.reset_vertical();
+        }
+        tr.h_p05 += dh;
+        tr.h_p50 += dh;
+        tr.h_p95 += dh;
+        if (tr.baseline_ready) {
+            tr.baseline_top_h += dh;
+        }
+        if (tr.filter_init) {
+            tr.f_top_h += dh;
+        }
+        tr.renewal_top_h += dh;
+    }
+    g_up_ = new_g;
+    u_axis_ = new_u;
+    v_axis_ = new_v;
 }
 
 void HumanTracker::rebuild_basis() {
@@ -137,32 +233,13 @@ void HumanTracker::set_cell_range_mm(uint16_t cell, float x, float y, float z, u
     }
 }
 
-bool HumanTracker::grow_cluster(uint16_t seed_cell, int retain_slot,
-                                uint16_t ref_mm, int candidate_index, Candidate& cand) {
-    static constexpr int dr[8] = {-1, -1, -1, 0, 0, 1, 1, 1};
-    static constexpr int dc[8] = {-1, 0, 1, -1, 1, -1, 0, 1};
-
-    const Point3f seed_pt = ws_.points[seed_cell];
-    const float seed_u = dot3_pt(seed_pt, u_axis_);
-    const float seed_v = dot3_pt(seed_pt, v_axis_);
-    const float max_horiz_r2 = 1.15f * 1.15f;  // Bound growth radius from seed
-
-    int box_r0 = 0, box_c0 = 0, box_r1 = kHeight - 1, box_c1 = kWidth - 1;
-    const bool retain_mode = retain_slot >= 0;
-    if (retain_mode) {
-        const Track& tr = tracks_[retain_slot];
-        const int row_pad = tr.locked_human &&
-            (tr.drop_top_m >= 0.30f || std::fabs(tr.f_top_v) >= 0.35f) ? 24 : 16;
-        box_r0 = std::max(0, tr.box_r0 - row_pad);
-        box_c0 = std::max(0, tr.box_c0 - 16);
-        box_r1 = std::min(kHeight - 1, tr.box_r1 + row_pad);
-        box_c1 = std::min(kWidth - 1, tr.box_c1 + 16);
+bool HumanTracker::finalize_candidate_slice(int q_begin, int q_end, int retain_slot,
+                                            bool from_retain, int candidate_index,
+                                            bool stamp_cells, Candidate& cand) {
+    const int n = q_end - q_begin;
+    if (n < cfg_.min_cluster_points) {
+        return false;
     }
-
-    int head = 0;
-    int tail = 0;
-    ws_.bfs_queue[tail++] = seed_cell;
-    ws_.cell_flags[seed_cell] |= kFlagVisited;
 
     float sum_x = 0.0f, sum_y = 0.0f, sum_z = 0.0f;
     float sum_u = 0.0f, sum_v = 0.0f, sum_h = 0.0f;
@@ -174,15 +251,15 @@ bool HumanTracker::grow_cluster(uint16_t seed_cell, int retain_slot,
     int motion_points = 0;
     int owned_points = 0;
 
-    while (head < tail) {
-        const uint16_t cur = ws_.bfs_queue[head++];
+    for (int i = q_begin; i < q_end; ++i) {
+        const uint16_t cur = ws_.bfs_queue[i];
         const int cr = cur >> 8;
         const int cc = cur & 255;
         const uint16_t cur_mm = ws_.cur_range_mm[cur];
         const Point3f pt = ws_.points[cur];
         const uint8_t cell_flags = ws_.cell_flags[cur];
         if (cell_flags & kFlagMotion) ++motion_points;
-        if (retain_mode && (cell_flags >> kOwnerShift) == retain_slot + 1) ++owned_points;
+        if (retain_slot >= 0 && (cell_flags >> kOwnerShift) == retain_slot + 1) ++owned_points;
 
         const float pu = dot3_pt(pt, u_axis_);
         const float pv = dot3_pt(pt, v_axis_);
@@ -206,53 +283,6 @@ bool HumanTracker::grow_cluster(uint16_t seed_cell, int retain_slot,
         if (cr > r1) r1 = cr;
         if (cc < c0) c0 = cc;
         if (cc > c1) c1 = cc;
-
-        for (int k = 0; k < 8; ++k) {
-            const int nr = cr + dr[k];
-            const int nc = cc + dc[k];
-            if (nr < box_r0 || nr > box_r1 || nc < box_c0 || nc > box_c1) continue;
-            const uint16_t nb = static_cast<uint16_t>((nr << 8) | nc);
-            if (ws_.cell_flags[nb] & kFlagVisited) continue;
-            const uint16_t nb_mm = ws_.cur_range_mm[nb];
-            if (nb_mm == 0) continue;
-
-            // Depth continuity gate
-            if (abs_diff_u16(nb_mm, cur_mm) > cfg_.bfs_step_mm) continue;
-
-            // Prevent bleeding into static background wall/floor:
-            // Grow across foreground pixels, pixels clearly closer than bg_far_mm,
-            // or (only in retain mode for locked humans) previously covered body pixels
-            // within tight depth proximity of ref_mm.
-            const uint16_t bg_mm = ws_.bg_far_mm[nb];
-            const bool is_fg = (ws_.cell_flags[nb] & kFlagFgSeed) != 0;
-            const bool was_owned = (ws_.cell_flags[nb] >> kOwnerShift) == retain_slot + 1;
-            if (!is_fg) {
-                const bool tight_retain_body =
-                    retain_mode && was_owned && (abs_diff_u16(nb_mm, ref_mm) <= 300);
-                if (!tight_retain_body && bg_mm > 0 && nb_mm + 140 >= bg_mm) {
-                    continue;
-                }
-            }
-
-            if (retain_mode && abs_diff_u16(nb_mm, ref_mm) > cfg_.retain_margin_mm + 350) {
-                continue;
-            }
-
-            // Physical horizontal radius cap around seed to avoid creeping across floor
-            const Point3f npt = ws_.points[nb];
-            const float du = dot3_pt(npt, u_axis_) - seed_u;
-            const float dv = dot3_pt(npt, v_axis_) - seed_v;
-            if (du * du + dv * dv > max_horiz_r2) continue;
-
-            ws_.cell_flags[nb] |= kFlagVisited;
-            if (tail < kCells) {
-                ws_.bfs_queue[tail++] = nb;
-            }
-        }
-    }
-
-    if (tail < cfg_.min_cluster_points) {
-        return false;
     }
 
     const float u_span = u_max - u_min;
@@ -272,7 +302,7 @@ bool HumanTracker::grow_cluster(uint16_t seed_cell, int retain_slot,
     int motion_lower = 0;
     int motion_upper = 0;
 
-    for (int i = 0; i < tail; ++i) {
+    for (int i = q_begin; i < q_end; ++i) {
         const uint16_t cell = ws_.bfs_queue[i];
         const float ph = dot3_pt(ws_.points[cell], g_up_);
         if (ws_.cell_flags[cell] & kFlagMotion) {
@@ -285,11 +315,11 @@ bool HumanTracker::grow_cluster(uint16_t seed_cell, int retain_slot,
         hist[b]++;
     }
 
-    const int target_05 = std::max(1, (tail * 5) / 100);
-    const int target_25 = std::max(1, (tail * 25) / 100);
-    const int target_50 = std::max(1, tail / 2);
-    const int target_75 = std::max(1, (tail * 75) / 100);
-    const int target_95 = std::max(1, (tail * 95) / 100);
+    const int target_05 = std::max(1, (n * 5) / 100);
+    const int target_25 = std::max(1, (n * 25) / 100);
+    const int target_50 = std::max(1, n / 2);
+    const int target_75 = std::max(1, (n * 75) / 100);
+    const int target_95 = std::max(1, (n * 95) / 100);
     int acc = 0;
     float hp05 = h_min, hp25 = h_min, hp50 = h_min, hp75 = h_max, hp95 = h_max;
     int b05 = 0, b95 = 0;
@@ -333,8 +363,9 @@ bool HumanTracker::grow_cluster(uint16_t seed_cell, int retain_slot,
     }
     const int min_third = std::min(third_counts[0], std::min(third_counts[1], third_counts[2]));
 
-    const float inv_n = 1.0f / static_cast<float>(tail);
-    cand.point_count = tail;
+    const float inv_n = 1.0f / static_cast<float>(n);
+    cand = Candidate{};
+    cand.point_count = n;
     cand.motion_points = motion_points;
     cand.motion_lower = motion_lower;
     cand.motion_upper = motion_upper;
@@ -359,14 +390,481 @@ bool HumanTracker::grow_cluster(uint16_t seed_cell, int retain_slot,
         static_cast<float>(min_third) / static_cast<float>(std::max(1, inner_points));
     cand.horiz_span_m = std::max(u_span, v_span);
     cand.aspect = cand.height_m / std::max(cand.horiz_span_m, 0.15f);
-    cand.from_retain = retain_mode;
+    cand.plane_rms_m = 1.0f;
+    cand.plane_inlier_25mm = 0.0f;
+    if (cfg_.enable_planar_surface_veto &&
+        n >= cfg_.human_min_lock_points &&
+        cand.horiz_span_m >= cfg_.planar_veto_min_horiz_m) {
+        float m00 = 0.0f, m01 = 0.0f, m02 = 0.0f;
+        float m11 = 0.0f, m12 = 0.0f, m22 = 0.0f;
+        for (int i = q_begin; i < q_end; ++i) {
+            const Point3f& p = ws_.points[ws_.bfs_queue[i]];
+            const float dx = p.x - cand.center.x;
+            const float dy = p.y - cand.center.y;
+            const float dz = p.z - cand.center.z;
+            m00 += dx * dx;
+            m01 += dx * dy;
+            m02 += dx * dz;
+            m11 += dy * dy;
+            m12 += dy * dz;
+            m22 += dz * dz;
+        }
+        Vec3f n_min{};
+        const float l0 = min_eigen_sym3(m00 * inv_n, m01 * inv_n, m02 * inv_n,
+                                        m11 * inv_n, m12 * inv_n, m22 * inv_n, n_min);
+        cand.plane_rms_m = std::sqrt(l0);
+        if (cand.plane_rms_m <= cfg_.planar_veto_max_rms_m) {
+            int inliers = 0;
+            for (int i = q_begin; i < q_end; ++i) {
+                const Point3f& p = ws_.points[ws_.bfs_queue[i]];
+                const float d = (p.x - cand.center.x) * n_min.x +
+                                (p.y - cand.center.y) * n_min.y +
+                                (p.z - cand.center.z) * n_min.z;
+                if (std::fabs(d) <= 0.025f) ++inliers;
+            }
+            cand.plane_inlier_25mm = static_cast<float>(inliers) * inv_n;
+        }
+    }
+    cand.from_retain = from_retain;
     cand.retain_track_slot = retain_slot;
 
-    for (int i = 0; i < tail; ++i) {
-        uint8_t& flags = ws_.cell_flags[ws_.bfs_queue[i]];
-        flags = (flags & ~kOwnerMask) | kFlagCandidate | (candidate_index << kOwnerShift);
+    if (stamp_cells && candidate_index >= 0 && candidate_index < kMaxCandidates) {
+        for (int i = q_begin; i < q_end; ++i) {
+            uint8_t& flags = ws_.cell_flags[ws_.bfs_queue[i]];
+            flags = static_cast<uint8_t>((flags & ~kOwnerMask) | kFlagCandidate |
+                                         (candidate_index << kOwnerShift));
+        }
     }
     return true;
+}
+
+int HumanTracker::grow_cluster_and_split(uint16_t seed_cell, int retain_slot,
+                                         uint16_t ref_mm, float dt,
+                                         Candidate* out_cands, int cand_count) {
+    static constexpr int dr[8] = {-1, -1, -1, 0, 0, 1, 1, 1};
+    static constexpr int dc[8] = {-1, 0, 1, -1, 1, -1, 0, 1};
+
+    const Point3f seed_pt = ws_.points[seed_cell];
+    const float seed_u = dot3_pt(seed_pt, u_axis_);
+    const float seed_v = dot3_pt(seed_pt, v_axis_);
+
+    int box_r0 = 0, box_c0 = 0, box_r1 = kHeight - 1, box_c1 = kWidth - 1;
+    const bool retain_mode = retain_slot >= 0;
+    bool has_nearby_peer = false;
+    if (retain_mode) {
+        const Track& tr = tracks_[retain_slot];
+        const int row_pad = tr.locked_human &&
+            (tr.drop_top_m >= 0.30f || std::fabs(tr.f_top_v) >= 0.35f) ? 24 : 16;
+        box_r0 = std::max(0, tr.box_r0 - row_pad);
+        box_c0 = std::max(0, tr.box_c0 - 16);
+        box_r1 = std::min(kHeight - 1, tr.box_r1 + row_pad);
+        box_c1 = std::min(kWidth - 1, tr.box_c1 + 16);
+        if (cfg_.enable_multi_person_split) {
+            for (int t = 0; t < kMaxTracks; ++t) {
+                if (t == retain_slot || !tracks_[t].active) continue;
+                const Track& peer = tracks_[t];
+                if (!peer.locked_human && peer.age_frames < 2) continue;
+                const float du_p = peer.cu - tr.cu;
+                const float dv_p = peer.cv - tr.cv;
+                if (du_p * du_p + dv_p * dv_p <= 1.50f * 1.50f &&
+                    std::fabs(peer.range_m - tr.range_m) <= 0.80f) {
+                    has_nearby_peer = true;
+                    box_r0 = std::min(box_r0, std::max(0, peer.box_r0 - 16));
+                    box_c0 = std::min(box_c0, std::max(0, peer.box_c0 - 16));
+                    box_r1 = std::max(box_r1, std::min(kHeight - 1, peer.box_r1 + 16));
+                    box_c1 = std::max(box_c1, std::min(kWidth - 1, peer.box_c1 + 16));
+                }
+            }
+        }
+    }
+    const float max_horiz_r = has_nearby_peer ? 1.85f : 1.15f;
+    const float max_horiz_r2 = max_horiz_r * max_horiz_r;
+
+    int head = 0;
+    int tail = 0;
+    ws_.bfs_queue[tail++] = seed_cell;
+    ws_.cell_flags[seed_cell] |= kFlagVisited;
+
+    float h_min = 1e9f, h_max = -1e9f;
+    float u_min = 1e9f, u_max = -1e9f;
+    float v_min = 1e9f, v_max = -1e9f;
+    float sum_u = 0.0f, sum_v = 0.0f, sum_r = 0.0f;
+
+    while (head < tail) {
+        const uint16_t cur = ws_.bfs_queue[head++];
+        const int cr = cur >> 8;
+        const int cc = cur & 255;
+        const uint16_t cur_mm = ws_.cur_range_mm[cur];
+        const Point3f pt = ws_.points[cur];
+
+        const float pu = dot3_pt(pt, u_axis_);
+        const float pv = dot3_pt(pt, v_axis_);
+        const float ph = dot3_pt(pt, g_up_);
+        sum_u += pu;
+        sum_v += pv;
+        sum_r += static_cast<float>(cur_mm) * 0.001f;
+        if (ph < h_min) h_min = ph;
+        if (ph > h_max) h_max = ph;
+        if (pu < u_min) u_min = pu;
+        if (pu > u_max) u_max = pu;
+        if (pv < v_min) v_min = pv;
+        if (pv > v_max) v_max = pv;
+
+        for (int k = 0; k < 8; ++k) {
+            const int nr = cr + dr[k];
+            const int nc = cc + dc[k];
+            if (nr < box_r0 || nr > box_r1 || nc < box_c0 || nc > box_c1) continue;
+            const uint16_t nb = static_cast<uint16_t>((nr << 8) | nc);
+            if (ws_.cell_flags[nb] & kFlagVisited) continue;
+            const uint16_t nb_mm = ws_.cur_range_mm[nb];
+            if (nb_mm == 0) continue;
+
+            // Depth continuity gate
+            if (abs_diff_u16(nb_mm, cur_mm) > cfg_.bfs_step_mm) continue;
+
+            // Prevent bleeding into static background wall/floor
+            const uint16_t bg_mm = ws_.bg_far_mm[nb];
+            const bool is_fg = (ws_.cell_flags[nb] & kFlagFgSeed) != 0;
+            const uint8_t prev_owner = ws_.cell_flags[nb] >> kOwnerShift;
+            const bool was_owned = (retain_mode && prev_owner == retain_slot + 1) ||
+                                   (has_nearby_peer && prev_owner > 0 && prev_owner <= kMaxTracks &&
+                                    tracks_[prev_owner - 1].active && tracks_[prev_owner - 1].locked_human);
+            if (!is_fg) {
+                const bool tight_retain_body =
+                    retain_mode && was_owned && (abs_diff_u16(nb_mm, ref_mm) <= 300);
+                if (!tight_retain_body && bg_mm > 0 && nb_mm + 140 >= bg_mm) {
+                    continue;
+                }
+            }
+
+            if (retain_mode && abs_diff_u16(nb_mm, ref_mm) > cfg_.retain_margin_mm + 350) {
+                continue;
+            }
+
+            // Physical horizontal radius cap around seed to avoid creeping across floor
+            const Point3f npt = ws_.points[nb];
+            const float du = dot3_pt(npt, u_axis_) - seed_u;
+            const float dv = dot3_pt(npt, v_axis_) - seed_v;
+            if (du * du + dv * dv > max_horiz_r2) continue;
+
+            ws_.cell_flags[nb] |= kFlagVisited;
+            if (tail < kCells) {
+                ws_.bfs_queue[tail++] = nb;
+            }
+        }
+    }
+
+    if (tail < cfg_.min_cluster_points) {
+        return cand_count;
+    }
+
+    const float u_span = u_max - u_min;
+    const float v_span = v_max - v_min;
+    const float raw_h_span = h_max - h_min;
+    const float max_pre_split_span = cfg_.enable_multi_person_split
+        ? std::max(cfg_.max_cluster_span_m, 2.80f)
+        : cfg_.max_cluster_span_m;
+    if (u_span > max_pre_split_span || v_span > max_pre_split_span ||
+        raw_h_span > cfg_.max_cluster_span_m) {
+        return cand_count;
+    }
+
+    // Multi-person anti-adhesion split 1: Track-guided partition when >= 2 active tracks
+    // project inside the same merged BFS component (prevents side-by-side swallowing).
+    if (cfg_.enable_multi_person_split && cand_count + 1 < kMaxCandidates &&
+        tail >= 2 * cfg_.min_cluster_points) {
+        const float mean_r = sum_r / static_cast<float>(tail);
+        int guide_slots[kMaxTracks];
+        float guide_u[kMaxTracks];
+        float guide_v[kMaxTracks];
+        float guide_r[kMaxTracks];
+        int guide_n = 0;
+
+        for (int pass = 0; pass < 2; ++pass) {
+            const bool want_locked = (pass == 0);
+            for (int t = 0; t < kMaxTracks; ++t) {
+                const Track& tr = tracks_[t];
+                if (!tr.active || tr.locked_human != want_locked) continue;
+                if (!tr.locked_human && (tr.age_frames < 1 || tr.horiz_span_m > cfg_.human_max_horiz_m)) {
+                    continue;
+                }
+                const float horizon = dt + tr.missed_sec;
+                const float pu = tr.cu + tr.vel_u * horizon;
+                const float pv = tr.cv + tr.vel_v * horizon;
+                if (pu < u_min - 0.32f || pu > u_max + 0.32f ||
+                    pv < v_min - 0.32f || pv > v_max + 0.32f) {
+                    continue;
+                }
+                if (std::fabs(tr.range_m - mean_r) > 0.85f) continue;
+                if (tr.h_p50 < h_min - 0.45f || tr.h_p50 > h_max + 0.45f) continue;
+                bool dup = false;
+                for (int g = 0; g < guide_n; ++g) {
+                    const float dgu = pu - guide_u[g];
+                    const float dgv = pv - guide_v[g];
+                    if (dgu * dgu + dgv * dgv < cfg_.split_guided_min_sep_m * cfg_.split_guided_min_sep_m) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup && guide_n < 6) {
+                    guide_slots[guide_n] = t;
+                    guide_u[guide_n] = pu;
+                    guide_v[guide_n] = pv;
+                    guide_r[guide_n] = tr.range_m;
+                    ++guide_n;
+                }
+            }
+        }
+
+        if (guide_n >= 2) {
+            int slice_begin[6];
+            int slice_end[6];
+            int valid_slices = 0;
+
+            if (guide_n == 2) {
+                // Refine cut line between the two predicted centers via 1D density valley
+                const float ax_u = guide_u[1] - guide_u[0];
+                const float ax_v = guide_v[1] - guide_v[0];
+                const float ax_len = std::sqrt(ax_u * ax_u + ax_v * ax_v);
+                const float eu = ax_u / std::max(ax_len, 1e-4f);
+                const float ev = ax_v / std::max(ax_len, 1e-4f);
+                const float p0 = guide_u[0] * eu + guide_v[0] * ev;
+                const float p1 = guide_u[1] * eu + guide_v[1] * ev;
+                constexpr int kCutBins = 24;
+                int c_hist[kCutBins] = {};
+                const float inv_span = static_cast<float>(kCutBins) / std::max(p1 - p0, 1e-3f);
+                for (int i = 0; i < tail; ++i) {
+                    const Point3f& pt = ws_.points[ws_.bfs_queue[i]];
+                    const float proj = dot3_pt(pt, u_axis_) * eu + dot3_pt(pt, v_axis_) * ev;
+                    const int b = static_cast<int>((proj - p0) * inv_span);
+                    if (b >= 0 && b < kCutBins) c_hist[b]++;
+                }
+                int best_b = kCutBins / 2;
+                int best_cnt = c_hist[best_b];
+                for (int b = kCutBins / 4; b <= (3 * kCutBins) / 4; ++b) {
+                    const int sm = c_hist[b] + (b > 0 ? c_hist[b - 1] : 0) +
+                                   (b + 1 < kCutBins ? c_hist[b + 1] : 0);
+                    const int cur_best_sm = best_cnt + (best_b > 0 ? c_hist[best_b - 1] : 0) +
+                                            (best_b + 1 < kCutBins ? c_hist[best_b + 1] : 0);
+                    if (sm < cur_best_sm) {
+                        best_b = b;
+                        best_cnt = c_hist[b];
+                    }
+                }
+                const float cut_proj = p0 + (static_cast<float>(best_b) + 0.5f) / inv_span;
+                uint16_t* mid = std::partition(
+                    ws_.bfs_queue, ws_.bfs_queue + tail,
+                    [&](uint16_t cell) {
+                        const Point3f& pt = ws_.points[cell];
+                        const float proj = dot3_pt(pt, u_axis_) * eu + dot3_pt(pt, v_axis_) * ev;
+                        return proj <= cut_proj;
+                    });
+                const int mid_idx = static_cast<int>(mid - ws_.bfs_queue);
+                slice_begin[0] = 0;
+                slice_end[0] = mid_idx;
+                slice_begin[1] = mid_idx;
+                slice_end[1] = tail;
+            } else {
+                // K-way in-place partition by nearest predicted track anchor
+                int cursor = 0;
+                for (int g = 0; g < guide_n; ++g) {
+                    slice_begin[g] = cursor;
+                    if (g == guide_n - 1) {
+                        slice_end[g] = tail;
+                        cursor = tail;
+                    } else {
+                        uint16_t* part_end = std::partition(
+                            ws_.bfs_queue + cursor, ws_.bfs_queue + tail,
+                            [&](uint16_t cell) {
+                                const Point3f& pt = ws_.points[cell];
+                                const float pu = dot3_pt(pt, u_axis_);
+                                const float pv = dot3_pt(pt, v_axis_);
+                                const float rm = static_cast<float>(ws_.cur_range_mm[cell]) * 0.001f;
+                                int best_g = g;
+                                float best_d = 1e9f;
+                                for (int k = g; k < guide_n; ++k) {
+                                    const float du = pu - guide_u[k];
+                                    const float dv = pv - guide_v[k];
+                                    const float dr_m = rm - guide_r[k];
+                                    const float d = du * du + dv * dv + 0.20f * dr_m * dr_m;
+                                    if (d < best_d) {
+                                        best_d = d;
+                                        best_g = k;
+                                    }
+                                }
+                                return best_g == g;
+                            });
+                        cursor = static_cast<int>(part_end - ws_.bfs_queue);
+                        slice_end[g] = cursor;
+                    }
+                }
+            }
+
+            for (int g = 0; g < guide_n; ++g) {
+                if (slice_end[g] - slice_begin[g] >= cfg_.min_cluster_points) {
+                    ++valid_slices;
+                }
+            }
+            if (valid_slices >= 2) {
+                int emitted = 0;
+                for (int g = 0; g < guide_n && cand_count < kMaxCandidates; ++g) {
+                    Candidate sub{};
+                    const int g_slot = guide_slots[g];
+                    const bool sub_retain = retain_mode && (g_slot == retain_slot || tracks_[g_slot].locked_human);
+                    if (finalize_candidate_slice(slice_begin[g], slice_end[g], g_slot, sub_retain,
+                                                 cand_count, true, sub)) {
+                        out_cands[cand_count++] = sub;
+                        ++emitted;
+                    }
+                }
+                if (emitted >= 1) {
+                    return cand_count;
+                }
+            }
+        }
+    }
+
+    // Multi-person anti-adhesion split 2: Unsupervised horizontal principal-axis peak-valley split
+    // for tall wide clusters (e.g. 2-3 upright people entering side-by-side before locking).
+    if (cfg_.enable_multi_person_split && cand_count + 1 < kMaxCandidates &&
+        tail >= 2 * cfg_.min_cluster_points && raw_h_span >= 0.90f &&
+        std::max(u_span, v_span) >= cfg_.split_min_horiz_span_m * 0.85f) {
+        const float inv_n = 1.0f / static_cast<float>(tail);
+        const float mean_u = sum_u * inv_n;
+        const float mean_v = sum_v * inv_n;
+        float cuu = 0.0f, cuv = 0.0f, cvv = 0.0f;
+        for (int i = 0; i < tail; ++i) {
+            const Point3f& pt = ws_.points[ws_.bfs_queue[i]];
+            const float du = dot3_pt(pt, u_axis_) - mean_u;
+            const float dv = dot3_pt(pt, v_axis_) - mean_v;
+            cuu += du * du;
+            cuv += du * dv;
+            cvv += dv * dv;
+        }
+        // Closed-form 2x2 principal eigenvector
+        const float diff = cuu - cvv;
+        const float angle = 0.5f * std::atan2(2.0f * cuv, diff);
+        const float eu = std::cos(angle);
+        const float ev = std::sin(angle);
+
+        float p_min = 1e9f, p_max = -1e9f;
+        for (int i = 0; i < tail; ++i) {
+            const Point3f& pt = ws_.points[ws_.bfs_queue[i]];
+            const float proj = (dot3_pt(pt, u_axis_) - mean_u) * eu +
+                               (dot3_pt(pt, v_axis_) - mean_v) * ev;
+            if (proj < p_min) p_min = proj;
+            if (proj > p_max) p_max = proj;
+        }
+        const float major_span = p_max - p_min;
+        if (major_span >= cfg_.split_min_horiz_span_m) {
+            constexpr float kAxisBin = 0.04f;
+            constexpr int kMaxAxisBins = 72;
+            const int n_bins = std::min(kMaxAxisBins, std::max(8, static_cast<int>(major_span / kAxisBin) + 1));
+            int bin_tot[kMaxAxisBins] = {};
+            int bin_up[kMaxAxisBins] = {};
+            const float upper_h_thresh = h_min + 0.55f * raw_h_span;
+            for (int i = 0; i < tail; ++i) {
+                const Point3f& pt = ws_.points[ws_.bfs_queue[i]];
+                const float proj = (dot3_pt(pt, u_axis_) - mean_u) * eu +
+                                   (dot3_pt(pt, v_axis_) - mean_v) * ev;
+                int b = static_cast<int>((proj - p_min) / kAxisBin);
+                if (b < 0) b = 0;
+                if (b >= n_bins) b = n_bins - 1;
+                bin_tot[b]++;
+                if (dot3_pt(pt, g_up_) >= upper_h_thresh) {
+                    bin_up[b]++;
+                }
+            }
+            int sm_tot[kMaxAxisBins] = {};
+            int sm_up[kMaxAxisBins] = {};
+            for (int b = 0; b < n_bins; ++b) {
+                sm_tot[b] = 2 * bin_tot[b] + (b > 0 ? bin_tot[b - 1] : 0) +
+                            (b + 1 < n_bins ? bin_tot[b + 1] : 0);
+                sm_up[b] = 2 * bin_up[b] + (b > 0 ? bin_up[b - 1] : 0) +
+                           (b + 1 < n_bins ? bin_up[b + 1] : 0);
+            }
+
+            const int min_sep_bins = std::max(6, static_cast<int>(cfg_.split_min_peak_sep_m / kAxisBin + 0.5f));
+            int prefix_tot[kMaxAxisBins + 1] = {};
+            for (int b = 0; b < n_bins; ++b) {
+                prefix_tot[b + 1] = prefix_tot[b] + bin_tot[b];
+            }
+            int best_valley = -1;
+            float best_score = 0.0f;
+            for (int v = 3; v < n_bins - 3; ++v) {
+                const int left_cnt = prefix_tot[v + 1];
+                const int right_cnt = tail - left_cnt;
+                if (left_cnt < cfg_.min_cluster_points || right_cnt < cfg_.min_cluster_points) {
+                    continue;
+                }
+                int lp = 0;
+                for (int b = 1; b <= v - 2; ++b) {
+                    if (sm_tot[b] > sm_tot[lp]) lp = b;
+                }
+                int rp = v + 2;
+                for (int b = v + 2; b < n_bins; ++b) {
+                    if (sm_tot[b] > sm_tot[rp]) rp = b;
+                }
+                if (rp - lp < min_sep_bins) continue;
+                const int min_peak_tot = std::min(sm_tot[lp], sm_tot[rp]);
+                const int min_peak_up = std::min(sm_up[lp], sm_up[rp]);
+                if (min_peak_tot < 24 || min_peak_up < 10) continue;
+
+                const float tot_ratio = static_cast<float>(sm_tot[v]) / static_cast<float>(min_peak_tot);
+                const float up_ratio = static_cast<float>(sm_up[v]) / static_cast<float>(min_peak_up);
+                if (tot_ratio <= 0.58f || up_ratio <= 0.35f) {
+                    const float balance = static_cast<float>(std::min(left_cnt, right_cnt)) /
+                                          static_cast<float>(std::max(left_cnt, right_cnt));
+                    const float score = (1.0f - std::min(tot_ratio, up_ratio)) *
+                                        static_cast<float>(min_peak_tot) * (0.5f + 0.5f * balance);
+                    if (score > best_score) {
+                        best_score = score;
+                        best_valley = v;
+                    }
+                }
+            }
+
+            if (best_valley >= 0) {
+                const float cut_val = p_min + (static_cast<float>(best_valley) + 0.5f) * kAxisBin;
+                uint16_t* mid = std::partition(
+                    ws_.bfs_queue, ws_.bfs_queue + tail,
+                    [&](uint16_t cell) {
+                        const Point3f& pt = ws_.points[cell];
+                        const float proj = (dot3_pt(pt, u_axis_) - mean_u) * eu +
+                                           (dot3_pt(pt, v_axis_) - mean_v) * ev;
+                        return proj <= cut_val;
+                    });
+                const int mid_idx = static_cast<int>(mid - ws_.bfs_queue);
+                Candidate left_c{}, right_c{};
+                const bool left_ok = finalize_candidate_slice(0, mid_idx, -1, false, -1, false, left_c);
+                const bool right_ok = finalize_candidate_slice(mid_idx, tail, -1, false, -1, false, right_c);
+                const bool both_human_like =
+                    left_ok && right_ok &&
+                    left_c.height_m >= 0.85f && right_c.height_m >= 0.85f &&
+                    left_c.horiz_span_m >= cfg_.human_min_horiz_m &&
+                    right_c.horiz_span_m >= cfg_.human_min_horiz_m;
+                if (both_human_like) {
+                    if (finalize_candidate_slice(0, mid_idx, retain_slot, retain_mode,
+                                                 cand_count, true, left_c)) {
+                        out_cands[cand_count++] = left_c;
+                    }
+                    if (cand_count < kMaxCandidates &&
+                        finalize_candidate_slice(mid_idx, tail, -1, false,
+                                                 cand_count, true, right_c)) {
+                        out_cands[cand_count++] = right_c;
+                    }
+                    return cand_count;
+                }
+            }
+        }
+    }
+
+    // Standard single unsplit cluster
+    Candidate single{};
+    if (finalize_candidate_slice(0, tail, retain_slot, retain_mode, cand_count, true, single)) {
+        out_cands[cand_count++] = single;
+    }
+    return cand_count;
 }
 
 bool HumanTracker::upright_geometry(const Candidate& cand) const {
@@ -384,6 +882,12 @@ bool HumanTracker::upright_geometry(const Candidate& cand) const {
         cand.max_vertical_gap_m > cfg_.human_max_vertical_gap_m ||
         cand.iqr_height_m < cfg_.human_min_iqr_ratio * cand.height_m ||
         cand.min_third_ratio < cfg_.human_min_third_ratio) {
+        return false;
+    }
+    if (cfg_.enable_planar_surface_veto &&
+        cand.horiz_span_m >= cfg_.planar_veto_min_horiz_m &&
+        cand.plane_rms_m <= cfg_.planar_veto_max_rms_m &&
+        cand.plane_inlier_25mm >= cfg_.planar_veto_min_inlier_25mm) {
         return false;
     }
     return true;
@@ -427,6 +931,127 @@ float HumanTracker::association_distance_squared(const Track& tr, const Candidat
     return distance_sq <= limit_3d * limit_3d ? distance_sq : INFINITY;
 }
 
+void HumanTracker::associate_group_optimal(bool locked_group, const Candidate* candidates,
+                                           int cand_count, float dt, uint8_t* cand_slots) {
+    int row_slots[kMaxTracks];
+    int n_rows = 0;
+    for (int t = 0; t < kMaxTracks; ++t) {
+        const Track& tr = tracks_[t];
+        if (tr.active && !tr.measured_this_frame && tr.locked_human == locked_group) {
+            row_slots[n_rows++] = t;
+        }
+    }
+    if (n_rows == 0) return;
+
+    int col_cands[kMaxCandidates];
+    int n_real_cols = 0;
+    for (int i = 0; i < cand_count; ++i) {
+        if (!cand_slots[i]) {
+            col_cands[n_real_cols++] = i;
+        }
+    }
+    if (n_real_cols == 0) return;
+
+    // Exact small-N Kuhn-Munkres (Hungarian) optimal bipartite matching with dummy unmatched
+    // columns (zero heap allocation). Maximizes valid matches first, then minimizes total cost.
+    constexpr int kMaxCols = kMaxCandidates + kMaxTracks;
+    constexpr float kUnmatchedCost = 50.0f;
+    const int n_cols = n_real_cols + n_rows;
+
+    float cost[kMaxTracks + 1][kMaxCols + 1];
+    for (int i = 1; i <= n_rows; ++i) {
+        const int t_slot = row_slots[i - 1];
+        const Track& tr = tracks_[t_slot];
+        for (int j = 1; j <= n_real_cols; ++j) {
+            const int c_idx = col_cands[j - 1];
+            const Candidate& cand = candidates[c_idx];
+            const float d2 = association_distance_squared(tr, cand, dt);
+            if (!std::isfinite(d2)) {
+                cost[i][j] = kUnmatchedCost;
+            } else {
+                float cval = 0.05f + d2;
+                if (tr.locked_human && tr.baseline_ready && upright_geometry(cand)) {
+                    const float dh_base = cand.height_m - tr.baseline_height;
+                    cval += 0.12f * dh_base * dh_base;
+                }
+                if (cand.from_retain && cand.retain_track_slot == t_slot) {
+                    cval -= 0.02f;
+                }
+                cost[i][j] = cval;
+            }
+        }
+        for (int j = n_real_cols + 1; j <= n_cols; ++j) {
+            cost[i][j] = kUnmatchedCost;
+        }
+    }
+
+    float u[kMaxTracks + 1] = {};
+    float v[kMaxCols + 1] = {};
+    int p[kMaxCols + 1] = {};
+    int way[kMaxCols + 1] = {};
+
+    for (int i = 1; i <= n_rows; ++i) {
+        p[0] = i;
+        int j0 = 0;
+        float minv[kMaxCols + 1];
+        bool used[kMaxCols + 1] = {};
+        for (int j = 0; j <= n_cols; ++j) {
+            minv[j] = 1e9f;
+            way[j] = 0;
+        }
+        do {
+            used[j0] = true;
+            const int i0 = p[j0];
+            float delta = 1e9f;
+            int j1 = 0;
+            for (int j = 1; j <= n_cols; ++j) {
+                if (used[j]) continue;
+                const float cur = cost[i0][j] - u[i0] - v[j];
+                if (cur < minv[j]) {
+                    minv[j] = cur;
+                    way[j] = j0;
+                }
+                if (minv[j] < delta) {
+                    delta = minv[j];
+                    j1 = j;
+                }
+            }
+            for (int j = 0; j <= n_cols; ++j) {
+                if (used[j]) {
+                    u[p[j]] += delta;
+                    v[j] -= delta;
+                } else {
+                    minv[j] -= delta;
+                }
+            }
+            j0 = j1;
+        } while (p[j0] != 0);
+
+        do {
+            const int j1 = way[j0];
+            p[j0] = p[j1];
+            j0 = j1;
+        } while (j0 != 0);
+    }
+
+    int row_assign[kMaxTracks + 1] = {};
+    for (int j = 1; j <= n_cols; ++j) {
+        if (p[j] > 0 && p[j] <= n_rows) {
+            row_assign[p[j]] = j;
+        }
+    }
+
+    for (int i = 1; i <= n_rows; ++i) {
+        const int col = row_assign[i];
+        if (col >= 1 && col <= n_real_cols && cost[i][col] < kUnmatchedCost * 0.5f) {
+            const int t_slot = row_slots[i - 1];
+            const int c_idx = col_cands[col - 1];
+            update_track_from_candidate(tracks_[t_slot], candidates[c_idx], dt);
+            cand_slots[c_idx] = static_cast<uint8_t>(t_slot + 1);
+        }
+    }
+}
+
 void HumanTracker::update_track_from_candidate(Track& tr, const Candidate& cand,
                                                float dt) {
     const bool continuous = tr.age_frames > 0 && tr.miss_frames == 0;
@@ -438,10 +1063,30 @@ void HumanTracker::update_track_from_candidate(Track& tr, const Candidate& cand,
     const Vec3f position = {cand.cu, cand.cv, 0.0f};
     MotionWindow& motion = tr.motion;
     bool moving = false;
+    MotionWindow saved_vert{};
+    const bool has_saved_vert =
+        cfg_.enable_vertical_articulation_lock && !tr.locked_human && motion.vert_active;
+    if (has_saved_vert) {
+        saved_vert = motion;
+    }
     if (!upright || !continuous || motion.seconds + dt > cfg_.motion_window_sec ||
         step_m > cfg_.human_max_speed_mps * dt || std::fabs(cand.height_m - tr.height_m) > 0.26f) {
         motion = MotionWindow{position};
         tr.upright_frames = 0;
+        if (has_saved_vert && upright && continuous && saved_vert.vert_sec + dt <= 2.2f) {
+            motion.vert_active = true;
+            motion.vert_sec = saved_vert.vert_sec;
+            motion.vert_frames = saved_vert.vert_frames;
+            motion.vert_origin_u = saved_vert.vert_origin_u;
+            motion.vert_origin_v = saved_vert.vert_origin_v;
+            motion.vert_min_h95 = saved_vert.vert_min_h95;
+            motion.vert_max_h95 = saved_vert.vert_max_h95;
+            motion.vert_min_h = saved_vert.vert_min_h;
+            motion.vert_max_h = saved_vert.vert_max_h;
+            motion.vert_min_h05 = saved_vert.vert_min_h05;
+            motion.vert_max_h05 = saved_vert.vert_max_h05;
+            motion.vert_dual_depth = saved_vert.vert_dual_depth;
+        }
     } else if (tr.upright_frames > 0) {
         motion.seconds += dt;
         motion.path_m += step_m;
@@ -464,9 +1109,67 @@ void HumanTracker::update_track_from_candidate(Track& tr, const Candidate& cand,
         moving = motion.moving_steps >= 2 && motion.depth_frames >= 2 &&
                  displacement >= min_displacement && displacement >= 0.60f * motion.path_m;
     }
+
+    bool vert_locked_now = false;
+    if (cfg_.enable_vertical_articulation_lock && !tr.locked_human) {
+        const bool dual_now = cand.motion_lower >= 2 && cand.motion_upper >= 2 &&
+                              cand.motion_points >= std::max(4, cand.point_count / 100);
+        if (!upright || !continuous || !motion.vert_active || motion.vert_sec + dt > 2.2f) {
+            if (upright) {
+                motion.vert_active = true;
+                motion.vert_sec = 0.0f;
+                motion.vert_frames = 1;
+                motion.vert_origin_u = cand.cu;
+                motion.vert_origin_v = cand.cv;
+                motion.vert_min_h95 = motion.vert_max_h95 = cand.h_p95;
+                motion.vert_min_h = motion.vert_max_h = cand.height_m;
+                motion.vert_min_h05 = motion.vert_max_h05 = cand.h_p05;
+                motion.vert_dual_depth = dual_now ? 1 : 0;
+            } else {
+                motion.reset_vertical();
+            }
+        } else {
+            motion.vert_sec += dt;
+            motion.vert_frames += 1;
+            if (cand.h_p95 < motion.vert_min_h95) motion.vert_min_h95 = cand.h_p95;
+            if (cand.h_p95 > motion.vert_max_h95) motion.vert_max_h95 = cand.h_p95;
+            if (cand.height_m < motion.vert_min_h) motion.vert_min_h = cand.height_m;
+            if (cand.height_m > motion.vert_max_h) motion.vert_max_h = cand.height_m;
+            if (cand.h_p05 < motion.vert_min_h05) motion.vert_min_h05 = cand.h_p05;
+            if (cand.h_p05 > motion.vert_max_h05) motion.vert_max_h05 = cand.h_p05;
+            if (dual_now) motion.vert_dual_depth += 1;
+
+            const float h95_exc = motion.vert_max_h95 - motion.vert_min_h95;
+            const float h_exc = motion.vert_max_h - motion.vert_min_h;
+            const float bot_drift = motion.vert_max_h05 - motion.vert_min_h05;
+            const float vdu = cand.cu - motion.vert_origin_u;
+            const float vdv = cand.cv - motion.vert_origin_v;
+            const float v_hdisp = std::sqrt(vdu * vdu + vdv * vdv);
+
+            if (motion.vert_dual_depth >= 2 && motion.vert_sec <= 2.2f && h95_exc >= 0.08f) {
+                tr.still_sec = std::min(tr.still_sec, cfg_.motion_window_sec * 0.5f);
+            }
+            if (motion.vert_frames >= cfg_.lock_min_frames &&
+                cand.point_count >= cfg_.human_min_lock_points &&
+                cand.horiz_span_m >= cfg_.human_min_horiz_m &&
+                motion.vert_dual_depth >= 4 &&
+                h95_exc >= 0.18f && h_exc >= 0.14f &&
+                bot_drift <= 0.18f && v_hdisp <= 0.35f) {
+                motion = MotionWindow{position};
+                tr.locked_human = true;
+                tr.still_sec = 0.0f;
+                tr.renewal_top_h = cand.h_p95;
+                tr.fall_state = FallState::kUpright;
+                tr.fall_reason = FallReason::kNone;
+                tr.low_posture_sec = 0.0f;
+                vert_locked_now = true;
+            }
+        }
+    }
+
     if (upright) {
         if (tr.upright_frames < cfg_.lock_min_frames) ++tr.upright_frames;
-        if (moving && tr.upright_frames >= cfg_.lock_min_frames &&
+        if (!vert_locked_now && moving && tr.upright_frames >= cfg_.lock_min_frames &&
             cand.horiz_span_m >= cfg_.human_min_horiz_m &&
             (tr.locked_human || cand.point_count >= cfg_.human_min_lock_points)) {
             motion = MotionWindow{position};
@@ -527,7 +1230,22 @@ void HumanTracker::update_track_from_candidate(Track& tr, const Candidate& cand,
         }
     }
 
-    update_kinematics_and_fall(tr, elapsed, continuous ? dt : 0.0f);
+    if (vert_locked_now) {
+        // Never backfill pre-admission vertical descent as fall evidence
+        tr.hist_count = 0;
+        tr.hist_head = 0;
+        tr.peak_down_vel = 0.0f;
+        tr.peak_down_acc = 0.0f;
+        tr.peak_brake_acc = 0.0f;
+        tr.low_posture_sec = 0.0f;
+        tr.fall_reason = FallReason::kNone;
+        tr.fall_state = FallState::kUpright;
+        tr.baseline_top_h = tr.baseline_ready ? std::max(tr.baseline_top_h, cand.h_p95) : cand.h_p95;
+        tr.baseline_height = tr.baseline_ready ? std::max(tr.baseline_height, cand.height_m) : cand.height_m;
+        tr.baseline_ready = true;
+    } else {
+        update_kinematics_and_fall(tr, elapsed, continuous ? dt : 0.0f);
+    }
     // Sustained, measured vertical motion can renew an established lock during a bend or rise.
     if (tr.locked_human && continuous && std::fabs(tr.f_top_h - tr.renewal_top_h) >= 0.20f &&
         std::fabs(tr.h_p95 - tr.f_top_h) <= 0.10f && cand.horiz_span_m >= 0.28f) {
@@ -651,9 +1369,12 @@ void HumanTracker::update_background(const uint8_t* candidate_owners) {
     for (int c = 0; c < kCells; ++c) {
         const uint16_t cur = ws_.cur_range_mm[c];
         const uint8_t flags = ws_.cell_flags[c];
+        const bool was_fg = (flags & kFlagFgSeed) != 0;
+        const bool was_motion = (flags & kFlagMotion) != 0;
         const uint8_t index = flags >> kOwnerShift;
-        uint8_t owner = flags & kFlagCandidate ? candidate_owners[index] : 0;
-        if (!(flags & kFlagCandidate) && index != 0) {
+        const bool matched_now = (flags & kFlagCandidate) != 0 && cur > 0 && candidate_owners[index] != 0;
+        uint8_t owner = (flags & kFlagCandidate) ? candidate_owners[index] : 0;
+        if (!(flags & kFlagCandidate) && index != 0 && index <= kMaxTracks) {
             const Track& prior = tracks_[index - 1];
             if (prior.active && prior.locked_human && prior.miss_frames > 0 &&
                 prior.miss_frames <= kShortMissFrames && prior.missed_sec <= 0.35f &&
@@ -661,7 +1382,11 @@ void HumanTracker::update_background(const uint8_t* candidate_owners) {
                 owner = index;
             }
         }
-        ws_.cell_flags[c] = owner << kOwnerShift;
+        uint8_t out_flags = static_cast<uint8_t>(owner << kOwnerShift);
+        if (was_fg) out_flags |= kFlagFgSeed;
+        if (was_motion) out_flags |= kFlagMotion;
+        if (matched_now) out_flags |= kFlagCandidate;
+        ws_.cell_flags[c] = out_flags;
         const uint16_t prev = ws_.prev_range_mm[c];
         ws_.prev_range_mm[c] = cur;
         if (cur == 0) continue;
@@ -729,8 +1454,9 @@ void HumanTracker::step(float dt_sec, FrameResult& out) {
     int valid_cells = 0;
     int fg_seeds = 0;
     for (int c = 0; c < kCells; ++c) {
-        const uint8_t owner = ws_.cell_flags[c] >> kOwnerShift;
-        uint8_t flags = retain_owner[owner] ? ws_.cell_flags[c] : 0;
+        const uint8_t raw_flags = ws_.cell_flags[c];
+        const uint8_t owner = raw_flags >> kOwnerShift;
+        uint8_t flags = (owner <= kMaxTracks && retain_owner[owner]) ? (raw_flags & kOwnerMask) : 0;
         const uint16_t cur = ws_.cur_range_mm[c];
         if (cur > 0) {
             valid_cells++;
@@ -780,7 +1506,7 @@ void HumanTracker::step(float dt_sec, FrameResult& out) {
         const int r1 = std::min(kHeight - 1, tr.box_r1 + row_pad);
         const int c1 = std::min(kWidth - 1, tr.box_c1 + 12);
 
-        // Pick best seed inside predicted region (prefer fg_seed or prev_locked near pred_mm)
+        // Pick best seed inside predicted region (prefer previously owned or fg_seed near pred_mm)
         int best_seed = -1;
         int best_score = 1000000;
         for (int r = r0; r <= r1; ++r) {
@@ -794,7 +1520,7 @@ void HumanTracker::step(float dt_sec, FrameResult& out) {
                 const bool is_fg = (ws_.cell_flags[cell] & kFlagFgSeed) != 0;
                 const bool was_owned = (ws_.cell_flags[cell] >> kOwnerShift) == t + 1;
                 if (!is_fg && !was_owned) continue;
-                const int score = dmm - (is_fg ? 250 : 0);
+                const int score = dmm - (is_fg ? 250 : 0) - (was_owned ? 120 : 0);
                 if (score < best_score) {
                     best_score = score;
                     best_seed = cell;
@@ -803,10 +1529,8 @@ void HumanTracker::step(float dt_sec, FrameResult& out) {
         }
 
         if (best_seed >= 0 && cand_count < kMaxCandidates) {
-            Candidate cand{};
-            if (grow_cluster(static_cast<uint16_t>(best_seed), t, pred_mm, cand_count, cand)) {
-                candidates[cand_count++] = cand;
-            }
+            cand_count = grow_cluster_and_split(static_cast<uint16_t>(best_seed), t, pred_mm, dt,
+                                                candidates, cand_count);
         }
     }
 
@@ -817,52 +1541,17 @@ void HumanTracker::step(float dt_sec, FrameResult& out) {
             const uint16_t cell = static_cast<uint16_t>((r << 8) | c);
             const uint8_t f = ws_.cell_flags[cell];
             if ((f & kFlagFgSeed) == 0 || (f & kFlagVisited) != 0) continue;
-            Candidate cand{};
-            if (grow_cluster(cell, -1, ws_.cur_range_mm[cell], cand_count, cand)) {
-                candidates[cand_count++] = cand;
-            }
+            cand_count = grow_cluster_and_split(cell, -1, ws_.cur_range_mm[cell], dt,
+                                                candidates, cand_count);
         }
     }
 
     out.candidate_count = cand_count;
 
-    // Stage 3: Greedy gated association (retain-origin candidates first, then nearest)
+    // Stage 3: Global optimal bipartite association (locked tracks first, then tentative tracks)
     uint8_t cand_slots[kMaxCandidates] = {};
-
-    // 3a. Direct retain matches
-    for (int i = 0; i < cand_count; ++i) {
-        if (!candidates[i].from_retain) continue;
-        const int slot = candidates[i].retain_track_slot;
-        if (slot < 0 || slot >= kMaxTracks || !tracks_[slot].active) continue;
-        Track& tr = tracks_[slot];
-        if (std::isfinite(association_distance_squared(tr, candidates[i], dt))) {
-            update_track_from_candidate(tr, candidates[i], dt);
-            cand_slots[i] = static_cast<uint8_t>(slot + 1);
-        }
-    }
-
-    // 3b. Associate remaining tracks to unmatched candidates
-    // Give established tracks priority over tentative tracks competing for a candidate.
-    for (bool locked : {true, false}) {
-        for (int t = 0; t < kMaxTracks; ++t) {
-            Track& tr = tracks_[t];
-            if (!tr.active || tr.measured_this_frame || tr.locked_human != locked) continue;
-            int best_c = -1;
-            float best_d = INFINITY;
-            for (int i = 0; i < cand_count; ++i) {
-                if (cand_slots[i]) continue;
-                const float distance = association_distance_squared(tr, candidates[i], dt);
-                if (distance < best_d) {
-                    best_d = distance;
-                    best_c = i;
-                }
-            }
-            if (best_c >= 0) {
-                update_track_from_candidate(tr, candidates[best_c], dt);
-                cand_slots[best_c] = static_cast<uint8_t>(t + 1);
-            }
-        }
-    }
+    associate_group_optimal(true, candidates, cand_count, dt, cand_slots);
+    associate_group_optimal(false, candidates, cand_count, dt, cand_slots);
 
     // 3c. Age out unmeasured tracks (never fabricate measured points)
     for (int t = 0; t < kMaxTracks; ++t) {
@@ -881,7 +1570,8 @@ void HumanTracker::step(float dt_sec, FrameResult& out) {
         tr.peak_brake_acc = 0.0f;
         tr.low_posture_sec = 0.0f;
         tr.fall_reason = FallReason::kNone;
-        tr.fall_state = tr.locked_human ? FallState::kUpright : FallState::kUnknown;
+        // Prolonged missing echo must report UNKNOWN, never fabricate UPRIGHT recovery
+        tr.fall_state = FallState::kUnknown;
         if (tr.miss_frames > cfg_.max_miss_frames) {
             tr.active = false;
         }
@@ -926,6 +1616,7 @@ void HumanTracker::step(float dt_sec, FrameResult& out) {
         if (!tr.active) continue;
         TrackSnapshot& s = out.tracks[out_n++];
         s.track_id = tr.id;
+        s.track_slot = t;
         s.locked_human = tr.locked_human;
         s.measured_this_frame = tr.measured_this_frame;
         s.point_count = tr.measured_this_frame ? tr.point_count : 0;

@@ -22,6 +22,14 @@ if VENDOR_DIR.is_dir() and str(VENDOR_DIR) not in sys.path:
     sys.path.insert(0, str(VENDOR_DIR))
 
 HTML_PATH = Path(__file__).with_name("human_s3_live.html")
+VENDOR_ASSETS_DIR = Path(__file__).with_name("vendor")
+_STATIC_MIME = {
+    ".js": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+}
 
 HEADER = struct.Struct("<4sIII")
 RUN = struct.Struct("<4sI")
@@ -30,7 +38,7 @@ FIRST_FRAME_TIMEOUT = 18.0
 FRAME_TIMEOUT = 3.0
 MAX_TRAIL_POINTS = 120
 MAX_KIN_SAMPLES = 120
-MAX_EVENTS = 40
+MAX_EVENTS = 80
 HISTORY_TTL_SEC = 20.0
 
 
@@ -219,6 +227,74 @@ class HumanLiveHub:
             self._events.clear()
             self._broadcast_locked("init", self._snapshot_locked())
 
+    def record_history_silent(self, frame):
+        """Record trails, kinematics, and transition events without broadcasting SSE (used during causal seek)."""
+        now_wall = round(wall_time() * 1000.0, 1)
+        with self._lock:
+            now = monotonic()
+            active_ids = set()
+            if frame.get("state") == "active":
+                for tr in frame.get("tracks", []):
+                    tid = str(tr["id"])
+                    active_ids.add(tid)
+                    self._last_seen[tid] = now
+                    xyz = tr.get("xyz_m")
+                    wxyz = tr.get("world_xyz_m")
+                    if isinstance(xyz, list) and len(xyz) == 3:
+                        trail = self._trails.setdefault(tid, deque(maxlen=MAX_TRAIL_POINTS))
+                        entry = {
+                            "seq": frame.get("seq"),
+                            "xyz_m": xyz,
+                            "fall_state": tr.get("fall_state", "UNKNOWN"),
+                        }
+                        if isinstance(wxyz, list) and len(wxyz) == 3:
+                            entry["world_xyz_m"] = wxyz
+                        trail.append(entry)
+                    kin = self._kinematics.setdefault(tid, deque(maxlen=MAX_KIN_SAMPLES))
+                    kin_entry = {
+                        "t_ms": now_wall,
+                        "h": tr.get("height_m", 0.0),
+                        "drop": tr.get("drop_m", 0.0),
+                        "v": tr.get("vel_mps", 0.0),
+                        "a": tr.get("acc_mps2", 0.0),
+                        "state": tr.get("fall_state", "UNKNOWN"),
+                    }
+                    if tr.get("semantic_label") is not None:
+                        kin_entry["sem"] = tr.get("semantic_label")
+                    if tr.get("fall_event_prob") is not None:
+                        kin_entry["fprob"] = tr.get("fall_event_prob")
+                    if tr.get("macro_tilt_deg") is not None:
+                        kin_entry["tilt"] = tr.get("macro_tilt_deg")
+                    kin.append(kin_entry)
+                    prev_st = self._prev_states.get(tid)
+                    cur_st = tr.get("fall_state", "UNKNOWN")
+                    if prev_st is None:
+                        self._events.appendleft({
+                            "wall_ms": now_wall,
+                            "kind": "lock",
+                            "text": "锁定目标 ID #{} (距离 {:.2f}m, 高度 {:.2f}m)".format(
+                                tid, tr.get("range_m", 0.0), tr.get("height_m", 0.0)
+                            ),
+                        })
+                    elif prev_st != cur_st:
+                        kind = "fall" if cur_st == "FALL_SUSPECTED" else ("warn" if cur_st == "FALLING" else "info")
+                        self._events.appendleft({
+                            "wall_ms": now_wall,
+                            "kind": kind,
+                            "text": "ID #{} 状态 {} -> {} (原因: {}, H={:.2f}m, 落差={:.2f}m)".format(
+                                tid, prev_st, cur_st, tr.get("fall_reason", "NONE"),
+                                tr.get("height_m", 0.0), tr.get("drop_m", 0.0),
+                            ),
+                        })
+                    self._prev_states[tid] = cur_st
+            for gone in list(self._prev_states.keys()):
+                if gone not in active_ids:
+                    self._prev_states.pop(gone, None)
+
+    def broadcast_init_snapshot(self):
+        with self._lock:
+            self._broadcast_locked("init", self._snapshot_locked())
+
     def _reset_histories_locked(self):
         self._trails.clear()
         self._kinematics.clear()
@@ -257,22 +333,33 @@ class HumanLiveHub:
                     active_ids.add(tid)
                     self._last_seen[tid] = now
                     xyz = tr.get("xyz_m")
+                    wxyz = tr.get("world_xyz_m")
                     if isinstance(xyz, list) and len(xyz) == 3:
                         trail = self._trails.setdefault(tid, deque(maxlen=MAX_TRAIL_POINTS))
-                        trail.append({
+                        entry = {
                             "seq": payload.get("seq"),
                             "xyz_m": xyz,
                             "fall_state": tr.get("fall_state", "UNKNOWN"),
-                        })
+                        }
+                        if isinstance(wxyz, list) and len(wxyz) == 3:
+                            entry["world_xyz_m"] = wxyz
+                        trail.append(entry)
                     kin = self._kinematics.setdefault(tid, deque(maxlen=MAX_KIN_SAMPLES))
-                    kin.append({
+                    kin_entry = {
                         "t_ms": now_wall,
                         "h": tr.get("height_m", 0.0),
                         "drop": tr.get("drop_m", 0.0),
                         "v": tr.get("vel_mps", 0.0),
                         "a": tr.get("acc_mps2", 0.0),
                         "state": tr.get("fall_state", "UNKNOWN"),
-                    })
+                    }
+                    if tr.get("semantic_label") is not None:
+                        kin_entry["sem"] = tr.get("semantic_label")
+                    if tr.get("fall_event_prob") is not None:
+                        kin_entry["fprob"] = tr.get("fall_event_prob")
+                    if tr.get("macro_tilt_deg") is not None:
+                        kin_entry["tilt"] = tr.get("macro_tilt_deg")
+                    kin.append(kin_entry)
                     prev_st = self._prev_states.get(tid)
                     cur_st = tr.get("fall_state", "UNKNOWN")
                     if prev_st is None:
@@ -301,7 +388,7 @@ class HumanLiveHub:
 
             payload["history_ids"] = list(self._last_seen)
             payload["history_epoch"] = self._history_epoch
-            payload["events_head"] = list(self._events)[:8]
+            payload["events_head"] = list(self._events)[:30]
             self._latest = payload
             self._broadcast_locked(None, payload)
 
@@ -360,6 +447,18 @@ def make_handler(hub):
             if path in ("/", "/index.html"):
                 body = HTML_PATH.read_bytes()
                 self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", body)
+                return
+            if path.startswith("/vendor/"):
+                rel = path[len("/vendor/"):]
+                if not rel or "/" in rel or "\\" in rel or rel in (".", ".."):
+                    self._send_bytes(HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"Not Found\n")
+                    return
+                asset = VENDOR_ASSETS_DIR / rel
+                if asset.is_file():
+                    mime = _STATIC_MIME.get(asset.suffix.lower(), "application/octet-stream")
+                    self._send_bytes(HTTPStatus.OK, mime, asset.read_bytes())
+                    return
+                self._send_bytes(HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"Not Found\n")
                 return
             if path == "/api/snapshot":
                 body = (json.dumps(hub.snapshot(), ensure_ascii=False) + "\n").encode("utf-8")
