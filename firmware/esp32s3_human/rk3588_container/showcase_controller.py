@@ -19,7 +19,11 @@ import time
 
 import numpy as np
 
-from perception_pipeline import process_cloud_payload, step_perception_frame
+from perception_pipeline import (
+    annotate_dual_shadow_consensus,
+    process_cloud_payload,
+    step_perception_frame,
+)
 from synthetic_scenes import (
     DEMO_CYCLE_FRAMES,
     generate_synthetic_crowd6_cells,
@@ -134,6 +138,7 @@ class ShowcaseController:
         hr09_sidecar,
         hub,
         slot,
+        macro_body_sidecar=None,
         hr10_sidecar=None,
         default_fps=10.0,
         loop=True,
@@ -148,6 +153,7 @@ class ShowcaseController:
         self._ground_refiner = ground_refiner
         self._env_mapper = env_mapper
         self._preview_encoder = preview_encoder
+        self._macro_body_sidecar = macro_body_sidecar
         self._hr09_sidecar = hr09_sidecar
         self._hr10_sidecar = hr10_sidecar
         self._hub = hub
@@ -268,6 +274,7 @@ class ShowcaseController:
                 "active_source_id": self._active_source_id,
                 "sources": sources_pub,
                 "playback": playback,
+                "macro_body": self._macro_body_sidecar.status_summary() if self._macro_body_sidecar else None,
                 "hr09_shadow": self._hr09_sidecar.status_summary() if self._hr09_sidecar else None,
                 "hr10_shadow": self._hr10_sidecar.status_summary() if self._hr10_sidecar else None,
                 "live_camera_url": self._hub._live_camera_url,
@@ -391,6 +398,8 @@ class ShowcaseController:
                             )
                 except Exception:
                     pass
+        if self._macro_body_sidecar is not None:
+            self._macro_body_sidecar.reset()
         if self._hr09_sidecar is not None:
             self._hr09_sidecar.reset()
         if self._hr10_sidecar is not None:
@@ -500,6 +509,11 @@ class ShowcaseController:
                 self._cond.wait(timeout=min(left, 0.08))
 
     def _publish_cached_frame(self, meta, target_idx, n_frames, cached_frame):
+        if cached_frame.get("tracks"):
+            annotate_dual_shadow_consensus(
+                cached_frame["tracks"],
+                semantic_source_pref=self._hub.semantic_source_pref,
+            )
         with self._lock:
             self._frame_idx = target_idx
             if 0 <= target_idx < len(self._timeline):
@@ -519,6 +533,8 @@ class ShowcaseController:
                 continue
             if self._hub.consume_background_reset():
                 self._tracker.reset()
+                if self._macro_body_sidecar is not None:
+                    self._macro_body_sidecar.reset()
                 if self._hr09_sidecar is not None:
                     self._hr09_sidecar.reset()
                 if self._hr10_sidecar is not None:
@@ -544,6 +560,7 @@ class ShowcaseController:
                     ground_refiner=self._ground_refiner,
                     env_mapper=self._env_mapper,
                     preview_encoder=self._preview_encoder,
+                    macro_body_sidecar=self._macro_body_sidecar,
                     hr09_sidecar=self._hr09_sidecar,
                     hr10_sidecar=self._hr10_sidecar,
                     semantic_source_pref=self._hub.semantic_source_pref,
@@ -560,6 +577,7 @@ class ShowcaseController:
                     tracker_ms=frame["tracker_ms"],
                     env_ms=frame["env_ms"],
                     preview_ms=frame.get("preview_ms"),
+                    macro_ms=frame.get("macro_ms"),
                     hr09_ms=frame.get("hr09_ms"),
                     hr10_ms=frame.get("hr10_ms"),
                 )
@@ -572,6 +590,7 @@ class ShowcaseController:
                     last_tracker_ms=frame["tracker_ms"],
                     last_env_ms=frame["env_ms"],
                     last_preview_ms=frame.get("preview_ms"),
+                    last_macro_ms=frame.get("macro_ms"),
                     last_hr09_ms=frame.get("hr09_ms"),
                     last_hr10_ms=frame.get("hr10_ms"),
                     last_total_ms=frame["latency_ms"],
@@ -642,6 +661,7 @@ class ShowcaseController:
                         ground_refiner=self._ground_refiner,
                         env_mapper=self._env_mapper,
                         preview_encoder=None,
+                        macro_body_sidecar=self._macro_body_sidecar,
                         hr09_sidecar=self._hr09_sidecar,
                         hr10_sidecar=self._hr10_sidecar,
                         fast_forward=(tracker_idx < target_idx - 24),
@@ -704,6 +724,8 @@ class ShowcaseController:
 
                 if self._hub.consume_background_reset():
                     self._tracker.reset()
+                    if self._macro_body_sidecar is not None:
+                        self._macro_body_sidecar.reset()
                     if self._hr09_sidecar is not None:
                         self._hr09_sidecar.reset()
                     if self._hr10_sidecar is not None:
@@ -747,6 +769,7 @@ class ShowcaseController:
                     recv_wall_ms=round(time.time() * 1000.0, 3),
                     recv_mono_ms=round(time.monotonic() * 1000.0, 3),
                     preview_encoder=self._preview_encoder,
+                    macro_body_sidecar=self._macro_body_sidecar,
                     hr09_sidecar=self._hr09_sidecar,
                     hr10_sidecar=self._hr10_sidecar,
                     stamp_s=t_s,
@@ -766,6 +789,7 @@ class ShowcaseController:
                     tracker_ms=frame["tracker_ms"],
                     env_ms=frame["env_ms"],
                     preview_ms=frame.get("preview_ms"),
+                    macro_ms=frame.get("macro_ms"),
                     hr09_ms=frame.get("hr09_ms"),
                     hr10_ms=frame.get("hr10_ms"),
                 )
@@ -776,6 +800,7 @@ class ShowcaseController:
                     last_tracker_ms=frame["tracker_ms"],
                     last_env_ms=frame["env_ms"],
                     last_preview_ms=frame.get("preview_ms"),
+                    last_macro_ms=frame.get("macro_ms"),
                     last_hr09_ms=frame.get("hr09_ms"),
                     last_hr10_ms=frame.get("hr10_ms"),
                     last_total_ms=frame["latency_ms"],
@@ -823,6 +848,7 @@ class ShowcaseController:
                     ground_refiner=self._ground_refiner,
                     env_mapper=self._env_mapper,
                     preview_encoder=None,
+                    macro_body_sidecar=self._macro_body_sidecar,
                     hr09_sidecar=self._hr09_sidecar,
                     hr10_sidecar=self._hr10_sidecar,
                     fast_forward=(tracker_idx < target_idx - 24),
@@ -876,6 +902,8 @@ class ShowcaseController:
 
             if self._hub.consume_background_reset():
                 self._tracker.reset()
+                if self._macro_body_sidecar is not None:
+                    self._macro_body_sidecar.reset()
                 if self._hr09_sidecar is not None:
                     self._hr09_sidecar.reset()
                 if self._hr10_sidecar is not None:
@@ -904,6 +932,7 @@ class ShowcaseController:
                 recv_wall_ms=round(time.time() * 1000.0, 3),
                 recv_mono_ms=round(time.monotonic() * 1000.0, 3),
                 preview_encoder=self._preview_encoder,
+                macro_body_sidecar=self._macro_body_sidecar,
                 hr09_sidecar=self._hr09_sidecar,
                 hr10_sidecar=self._hr10_sidecar,
                 stamp_s=seq * 0.100,
@@ -925,6 +954,7 @@ class ShowcaseController:
                 tracker_ms=frame["tracker_ms"],
                 env_ms=frame["env_ms"],
                 preview_ms=frame.get("preview_ms"),
+                macro_ms=frame.get("macro_ms"),
                 hr09_ms=frame.get("hr09_ms"),
                 hr10_ms=frame.get("hr10_ms"),
             )
@@ -935,6 +965,7 @@ class ShowcaseController:
                 last_tracker_ms=frame["tracker_ms"],
                 last_env_ms=frame["env_ms"],
                 last_preview_ms=frame.get("preview_ms"),
+                last_macro_ms=frame.get("macro_ms"),
                 last_hr09_ms=frame.get("hr09_ms"),
                 last_hr10_ms=frame.get("hr10_ms"),
                 last_total_ms=frame["latency_ms"],

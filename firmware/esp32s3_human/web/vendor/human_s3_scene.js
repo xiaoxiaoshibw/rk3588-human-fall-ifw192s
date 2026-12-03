@@ -11,6 +11,8 @@
   const MAX_HUMAN_VOXELS = 4096;
   const MAX_SKEL_BONES = MAX_TRACK_OVERLAYS * 14;
   const MAX_SKEL_JOINTS = MAX_TRACK_OVERLAYS * 15;
+  const MAX_MACRO_ANCHORS = MAX_TRACK_OVERLAYS * 3;
+  const MAX_MACRO_SPINES = MAX_TRACK_OVERLAYS * 2;
   const MAX_TRAIL_PTS = 120;
 
   function sensorToWorldFallback(xyz, pitchDeg) {
@@ -57,14 +59,19 @@
       humanMesh: null,
       skelBoneMesh: null,
       skelJointMesh: null,
+      macroSpineMesh: null,
+      macroAnchorMesh: null,
+      macroTipMesh: null,
       overlays: [],
       pickTargets: [],
       dummyObj: null,
       tmpColor: null,
       tmpProj: null,
       tmpQuat: null,
+      tmpMat4: null,
       tmpVecA: null,
       tmpVecB: null,
+      tmpVecC: null,
       tmpDir: null,
       tmpMid: null,
       upAxis: null,
@@ -225,6 +232,45 @@
         skelJointMesh.renderOrder = 22;
         scene.add(skelJointMesh);
 
+        // Pure-physics Macro-Body instanced meshes (3 anchors + 2 spine segments + axis tip cone)
+        const macroSpineMesh = new THREE.InstancedMesh(
+          new THREE.CylinderGeometry(0.024, 0.024, 1.0, 10),
+          new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.94, depthTest: false, depthWrite: false }),
+          MAX_MACRO_SPINES
+        );
+        macroSpineMesh.setColorAt(0, new THREE.Color(0x2ee59d));
+        macroSpineMesh.instanceColor.needsUpdate = true;
+        macroSpineMesh.count = 0;
+        macroSpineMesh.frustumCulled = false;
+        macroSpineMesh.renderOrder = 23;
+        scene.add(macroSpineMesh);
+
+        const macroAnchorMesh = new THREE.InstancedMesh(
+          new THREE.SphereGeometry(1.0, 14, 10),
+          new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.98, depthTest: false, depthWrite: false }),
+          MAX_MACRO_ANCHORS
+        );
+        macroAnchorMesh.setColorAt(0, new THREE.Color(0x38d9f5));
+        macroAnchorMesh.instanceColor.needsUpdate = true;
+        macroAnchorMesh.count = 0;
+        macroAnchorMesh.frustumCulled = false;
+        macroAnchorMesh.renderOrder = 24;
+        scene.add(macroAnchorMesh);
+
+        const macroTipMesh = new THREE.InstancedMesh(
+          new THREE.ConeGeometry(0.055, 0.14, 10),
+          new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.96, depthTest: false, depthWrite: false }),
+          MAX_TRACK_OVERLAYS
+        );
+        macroTipMesh.setColorAt(0, new THREE.Color(0xc084fc));
+        macroTipMesh.instanceColor.needsUpdate = true;
+        macroTipMesh.count = 0;
+        macroTipMesh.frustumCulled = false;
+        macroTipMesh.renderOrder = 25;
+        scene.add(macroTipMesh);
+
+        const ellipsoidGeom = new THREE.SphereGeometry(1.0, 16, 12);
+
         const boxUnitGeom = new THREE.BoxGeometry(1, 1, 1);
         const boxEdgesGeom = new THREE.EdgesGeometry(boxUnitGeom);
         const pickMat = new THREE.MeshBasicMaterial({ visible: false });
@@ -298,6 +344,20 @@
           skel.renderOrder = 20;
           grp.add(skel);
 
+          // Oriented 3D PCA Body Ellipsoid wireframe (truthful physical envelope)
+          const ellipMat = new THREE.MeshBasicMaterial({
+            color: 0x38d9f5,
+            wireframe: true,
+            transparent: true,
+            opacity: 0.34,
+            depthWrite: false,
+          });
+          const ellipsoid = new THREE.Mesh(ellipsoidGeom, ellipMat);
+          ellipsoid.visible = false;
+          ellipsoid.frustumCulled = false;
+          ellipsoid.renderOrder = 18;
+          grp.add(ellipsoid);
+
           scene.add(grp);
 
           const labelEl = document.createElement("button");
@@ -329,6 +389,9 @@
             skelArr,
             skelColArr,
             hasSkeleton: false,
+            ellipsoid,
+            ellipMat,
+            hasMacroBody: false,
             labelEl,
             anchor: new THREE.Vector3(),
             isSuspected: false,
@@ -348,14 +411,19 @@
         ctx.humanMesh = humanMesh;
         ctx.skelBoneMesh = skelBoneMesh;
         ctx.skelJointMesh = skelJointMesh;
+        ctx.macroSpineMesh = macroSpineMesh;
+        ctx.macroAnchorMesh = macroAnchorMesh;
+        ctx.macroTipMesh = macroTipMesh;
         ctx.overlays = overlays;
         ctx.pickTargets = pickTargets;
         ctx.dummyObj = new THREE.Object3D();
         ctx.tmpColor = new THREE.Color();
         ctx.tmpProj = new THREE.Vector3();
         ctx.tmpQuat = new THREE.Quaternion();
+        ctx.tmpMat4 = new THREE.Matrix4();
         ctx.tmpVecA = new THREE.Vector3();
         ctx.tmpVecB = new THREE.Vector3();
+        ctx.tmpVecC = new THREE.Vector3();
         ctx.tmpDir = new THREE.Vector3();
         ctx.tmpMid = new THREE.Vector3();
         ctx.upAxis = new THREE.Vector3(0, 1, 0);
@@ -424,7 +492,9 @@
       }
       if (ctx.humanMesh) {
         ctx.humanMesh.visible = L.human;
-        const xrayMode = Boolean(L.skeleton && state.renderedSkeletons > 0);
+        const showMacro = Boolean(L.macroBody && state.renderedMacroBodies > 0);
+        const showSkel = Boolean(L.skeleton && state.renderedSkeletons > 0);
+        const xrayMode = showMacro || showSkel;
         const mat = ctx.humanMesh.material;
         if (Boolean(mat.transparent) !== xrayMode) {
           mat.transparent = xrayMode;
@@ -433,8 +503,11 @@
         }
         mat.opacity = xrayMode ? 0.54 : 1.0;
       }
-      if (ctx.skelBoneMesh) ctx.skelBoneMesh.visible = L.skeleton;
-      if (ctx.skelJointMesh) ctx.skelJointMesh.visible = L.skeleton;
+      if (ctx.skelBoneMesh) ctx.skelBoneMesh.visible = Boolean(L.skeleton);
+      if (ctx.skelJointMesh) ctx.skelJointMesh.visible = Boolean(L.skeleton);
+      if (ctx.macroSpineMesh) ctx.macroSpineMesh.visible = Boolean(L.macroBody);
+      if (ctx.macroAnchorMesh) ctx.macroAnchorMesh.visible = Boolean(L.macroBody);
+      if (ctx.macroTipMesh) ctx.macroTipMesh.visible = Boolean(L.macroBody);
       if (ctx.sensorGroup) ctx.sensorGroup.visible = L.fov;
       if (ctx.rangeRingsGroup) ctx.rangeRingsGroup.visible = L.rangeRings;
       for (let i = 0; i < ctx.overlays.length; i++) {
@@ -443,6 +516,7 @@
         ov.trail.visible = L.trail;
         ov.ring.visible = L.ring;
         ov.skel.visible = Boolean(ov.hasSkeleton && L.skeleton);
+        if (ov.ellipsoid) ov.ellipsoid.visible = Boolean(ov.hasMacroBody && L.macroBody);
       }
     }
 
@@ -547,7 +621,7 @@
             dummy.updateMatrix();
             humanMesh.setMatrixAt(voxCursor, dummy.matrix);
 
-            const baseHex = Lib.resolveVoxelColorHex(t, state.voxelColorMode, wz);
+            const baseHex = Lib.resolveVoxelColorHex(t, state.voxelColorMode, wz, state.semanticSourcePref);
             col.setHex(baseHex);
             if (state.voxelColorMode !== "height") {
               const shade = 0.78 + 0.28 * Math.max(0, Math.min(1, wz / 1.75));
@@ -566,15 +640,24 @@
       const used = Math.min(tracks.length, MAX_TRACK_OVERLAYS);
       const skelBoneMesh = ctx.skelBoneMesh;
       const skelJointMesh = ctx.skelJointMesh;
+      const macroSpineMesh = ctx.macroSpineMesh;
+      const macroAnchorMesh = ctx.macroAnchorMesh;
+      const macroTipMesh = ctx.macroTipMesh;
       const vecA = ctx.tmpVecA;
       const vecB = ctx.tmpVecB;
+      const vecC = ctx.tmpVecC;
       const dirV = ctx.tmpDir;
       const midV = ctx.tmpMid;
       const upAxis = ctx.upAxis;
       const quat = ctx.tmpQuat;
+      const mat4 = ctx.tmpMat4;
       let boneCursor = 0;
       let jointCursor = 0;
       let renderedSkels = 0;
+      let macroSpineCursor = 0;
+      let macroAnchorCursor = 0;
+      let macroTipCursor = 0;
+      let renderedMacro = 0;
 
       for (let i = 0; i < MAX_TRACK_OVERLAYS; i++) {
         const ov = ctx.overlays[i];
@@ -583,6 +666,8 @@
           ov.pickBox.userData.tid = null;
           ov.hasSkeleton = false;
           ov.skel.visible = false;
+          ov.hasMacroBody = false;
+          if (ov.ellipsoid) ov.ellipsoid.visible = false;
           ov.labelEl.style.display = "none";
           ov.isSuspected = false;
           continue;
@@ -592,7 +677,8 @@
         const hex = Lib.resolveVoxelColorHex(
           t,
           state.voxelColorMode === "semantic" ? "semantic" : "state",
-          t.height_m || 1.0
+          t.height_m || 1.0,
+          state.semanticSourcePref
         );
         const wc = trackWorldCenter(t, pitchDeg);
 
@@ -732,21 +818,145 @@
           ov.skel.visible = false;
         }
 
+        // Pure-physics Macro-Body (3 measured anchors + principal torso axis + 3D oriented ellipsoid)
+        const mb = t.macro_body && typeof t.macro_body === "object" ? t.macro_body : null;
+        if (mb && Array.isArray(mb.head_xyz) && Array.isArray(mb.torso_xyz) && Array.isArray(mb.base_xyz)) {
+          const tiltHex = Lib.tiltColorHex(mb.tilt_deg);
+          const hx = Number(mb.head_xyz[0]) || 0, hy = Number(mb.head_xyz[2]) || 0, hz = -(Number(mb.head_xyz[1]) || 0);
+          const tx = Number(mb.torso_xyz[0]) || 0, ty = Number(mb.torso_xyz[2]) || 0, tz = -(Number(mb.torso_xyz[1]) || 0);
+          const bx = Number(mb.base_xyz[0]) || 0, by = Number(mb.base_xyz[2]) || 0, bz = -(Number(mb.base_xyz[1]) || 0);
+
+          // 2 thick spine segments: base -> torso -> head
+          const segPairs = [[bx, by, bz, tx, ty, tz], [tx, ty, tz, hx, hy, hz]];
+          col.setHex(tiltHex);
+          for (let s = 0; s < 2 && macroSpineMesh && macroSpineCursor < MAX_MACRO_SPINES; s++) {
+            const p = segPairs[s];
+            vecA.set(p[0], p[1], p[2]);
+            vecB.set(p[3], p[4], p[5]);
+            dirV.subVectors(vecB, vecA);
+            const len = dirV.length();
+            if (len > 1e-3) {
+              midV.addVectors(vecA, vecB).multiplyScalar(0.5);
+              dirV.multiplyScalar(1.0 / len);
+              if (dirV.y < -0.9999) {
+                quat.setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI);
+              } else {
+                quat.setFromUnitVectors(upAxis, dirV);
+              }
+              dummy.position.copy(midV);
+              dummy.quaternion.copy(quat);
+              const rad = isSelected ? 1.25 : 1.0;
+              dummy.scale.set(rad, len, rad);
+              dummy.updateMatrix();
+              macroSpineMesh.setMatrixAt(macroSpineCursor, dummy.matrix);
+              macroSpineMesh.setColorAt(macroSpineCursor, col);
+              macroSpineCursor++;
+            }
+          }
+
+          // 3 measured anchor spheres (head=gold-cyan, torso=white, base=emerald/coral)
+          if (macroAnchorMesh) {
+            const anchors = [
+              { x: hx, y: hy, z: hz, r: isSelected ? 0.072 : 0.062, c: 0xfff3c4 },
+              { x: tx, y: ty, z: tz, r: isSelected ? 0.060 : 0.052, c: 0xffffff },
+              { x: bx, y: by, z: bz, r: isSelected ? 0.052 : 0.046, c: (mb.floor_contact_ratio || 0) >= 0.40 ? 0xff758f : 0x38d9f5 },
+            ];
+            dummy.quaternion.identity();
+            for (let a = 0; a < 3 && macroAnchorCursor < MAX_MACRO_ANCHORS; a++) {
+              const an = anchors[a];
+              dummy.position.set(an.x, an.y, an.z);
+              dummy.scale.set(an.r, an.r, an.r);
+              dummy.updateMatrix();
+              macroAnchorMesh.setMatrixAt(macroAnchorCursor, dummy.matrix);
+              col.setHex(an.c);
+              macroAnchorMesh.setColorAt(macroAnchorCursor, col);
+              macroAnchorCursor++;
+            }
+          }
+
+          // Principal axis directional cone at head end
+          if (macroTipMesh && macroTipCursor < MAX_TRACK_OVERLAYS && Array.isArray(mb.axis_vec) && mb.axis_vec.length === 3) {
+            dirV.set(Number(mb.axis_vec[0]) || 0, Number(mb.axis_vec[2]) || 0, -(Number(mb.axis_vec[1]) || 0));
+            if (dirV.lengthSq() > 1e-6) {
+              dirV.normalize();
+              if (dirV.y < -0.9999) {
+                quat.setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI);
+              } else {
+                quat.setFromUnitVectors(upAxis, dirV);
+              }
+              dummy.position.set(hx + dirV.x * 0.11, hy + dirV.y * 0.11, hz + dirV.z * 0.11);
+              dummy.quaternion.copy(quat);
+              dummy.scale.set(1, 1, 1);
+              dummy.updateMatrix();
+              macroTipMesh.setMatrixAt(macroTipCursor, dummy.matrix);
+              col.setHex(tiltHex);
+              macroTipMesh.setColorAt(macroTipCursor, col);
+              macroTipCursor++;
+            }
+          }
+
+          // Oriented 3D PCA Body Ellipsoid (exact right-handed world -> Three basis)
+          if (
+            ov.ellipsoid &&
+            Array.isArray(mb.center_xyz) &&
+            Array.isArray(mb.ellipsoid_radii) &&
+            Array.isArray(mb.axis_vec) &&
+            Array.isArray(mb.axis2_vec) &&
+            Array.isArray(mb.axis3_vec)
+          ) {
+            ov.ellipsoid.position.set(
+              Number(mb.center_xyz[0]) || cx,
+              Number(mb.center_xyz[2]) || cy,
+              -(Number(mb.center_xyz[1]) || -cz)
+            );
+            vecA.set(Number(mb.axis2_vec[0]) || 1, Number(mb.axis2_vec[2]) || 0, -(Number(mb.axis2_vec[1]) || 0)).normalize();
+            vecB.set(Number(mb.axis_vec[0]) || 0, Number(mb.axis_vec[2]) || 1, -(Number(mb.axis_vec[1]) || 0)).normalize();
+            vecC.set(Number(mb.axis3_vec[0]) || 0, Number(mb.axis3_vec[2]) || 0, -(Number(mb.axis3_vec[1]) || 1)).normalize();
+            mat4.makeBasis(vecA, vecB, vecC);
+            ov.ellipsoid.quaternion.setFromRotationMatrix(mat4);
+            ov.ellipsoid.scale.set(
+              Math.max(0.07, Number(mb.ellipsoid_radii[0]) || 0.22),
+              Math.max(0.14, Number(mb.ellipsoid_radii[1]) || 0.55),
+              Math.max(0.07, Number(mb.ellipsoid_radii[2]) || 0.18)
+            );
+            ov.ellipMat.color.setHex(isSelected ? 0xc084fc : tiltHex);
+            ov.ellipMat.opacity = isSelected ? 0.44 : 0.30;
+            ov.hasMacroBody = true;
+            ov.ellipsoid.visible = Boolean(state.layers.macroBody);
+          } else {
+            ov.hasMacroBody = false;
+            if (ov.ellipsoid) ov.ellipsoid.visible = false;
+          }
+          renderedMacro++;
+        } else {
+          ov.hasMacroBody = false;
+          if (ov.ellipsoid) ov.ellipsoid.visible = false;
+        }
+
         ov.anchor.set(cx, bmax[2] + 0.17, cz);
         const stInfo = Lib.fallStateInfo(t.fall_state);
         const spd = Number.isFinite(t.horiz_speed_mps) ? t.horiz_speed_mps.toFixed(2) : "0.00";
         const semDisp = Lib.resolveSemanticDisplay(t, state.semanticSourcePref);
         const semInfo = semDisp.primaryLabel ? Lib.semanticInfo(semDisp.primaryLabel) : null;
-        const semPart = semInfo
-          ? ` · ${semInfo.shortLabel}${semDisp.primaryConf != null ? Math.round(semDisp.primaryConf * 100) + "%" : ""}`
-          : ` · ${Lib.inferKinematicActivity(t).label}`;
+        let semPart = "";
+        if (semInfo && semDisp.primarySource === "macro_body") {
+          semPart = ` · 物理:${semInfo.shortLabel}`;
+        } else if (semInfo) {
+          semPart = ` · ${semInfo.shortLabel}${semDisp.primaryConf != null ? Math.round(semDisp.primaryConf * 100) + "%" : ""}`;
+        } else {
+          semPart = ` · ${Lib.inferKinematicActivity(t).label}`;
+        }
+        const tiltPart = mb && Number.isFinite(mb.tilt_deg) ? ` · θ=${Math.round(mb.tilt_deg)}°` : "";
         ov.labelEl.dataset.tid = String(t.id);
-        ov.labelEl.textContent = `#${t.id} ${stInfo.shortLabel}${semPart} · H=${(t.height_m || 0).toFixed(2)}m · ${spd}m/s`;
+        ov.labelEl.dataset.semSource = semDisp.primarySource;
+        ov.labelEl.dataset.semLabel = semDisp.primaryLabel || "";
+        ov.labelEl.textContent = `#${t.id} ${stInfo.shortLabel}${semPart}${tiltPart} · H=${(t.height_m || 0).toFixed(2)}m · ${spd}m/s`;
         ov.labelEl.className = "hud-label " + (t.fall_state || "UNKNOWN") + (isSelected ? " selected" : "");
         ov.group.visible = true;
       }
 
       state.renderedSkeletons = renderedSkels;
+      state.renderedMacroBodies = renderedMacro;
       if (skelBoneMesh) {
         skelBoneMesh.count = boneCursor;
         skelBoneMesh.instanceMatrix.needsUpdate = true;
@@ -756,6 +966,21 @@
         skelJointMesh.count = jointCursor;
         skelJointMesh.instanceMatrix.needsUpdate = true;
         if (skelJointMesh.instanceColor) skelJointMesh.instanceColor.needsUpdate = true;
+      }
+      if (macroSpineMesh) {
+        macroSpineMesh.count = macroSpineCursor;
+        macroSpineMesh.instanceMatrix.needsUpdate = true;
+        if (macroSpineMesh.instanceColor) macroSpineMesh.instanceColor.needsUpdate = true;
+      }
+      if (macroAnchorMesh) {
+        macroAnchorMesh.count = macroAnchorCursor;
+        macroAnchorMesh.instanceMatrix.needsUpdate = true;
+        if (macroAnchorMesh.instanceColor) macroAnchorMesh.instanceColor.needsUpdate = true;
+      }
+      if (macroTipMesh) {
+        macroTipMesh.count = macroTipCursor;
+        macroTipMesh.instanceMatrix.needsUpdate = true;
+        if (macroTipMesh.instanceColor) macroTipMesh.instanceColor.needsUpdate = true;
       }
       applyLayerAndMaterialSettings();
     }

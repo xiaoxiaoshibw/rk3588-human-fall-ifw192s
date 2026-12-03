@@ -909,6 +909,7 @@ canvas.chart-canvas { width: 100%; height: 100%; display: block; }
 .perf-seg { height: 100%; transition: width 0.2s; }
 .perf-seg.decode { background: #38d9f5; }
 .perf-seg.tracker { background: #2ee59d; }
+.perf-seg.macro { background: #c084fc; }
 .perf-seg.env { background: #a78bfa; }
 .perf-seg.preview { background: #60a5fa; }
 .perf-seg.hr09 { background: #ffb84d; }
@@ -986,6 +987,21 @@ canvas.chart-canvas { width: 100%; height: 100%; display: block; }
 }
 .pb-fill { height: 100%; border-radius: 999px; }
 .pb-val { text-align: right; color: var(--text); font-weight: 600; }
+
+.macro-body-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 3px 8px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: rgba(192, 132, 252, 0.10);
+  border: 1px solid rgba(192, 132, 252, 0.36);
+  font-size: 10px;
+  color: #efe1ff;
+}
+.macro-body-strip .mb-tag { color: #d8b4fe; font-weight: 700; }
 
 .hr10-skel-strip {
   display: flex;
@@ -1136,6 +1152,7 @@ canvas.chart-canvas { width: 100%; height: 100%; display: block; }
 .pill.UNKNOWN { color: var(--muted); background: rgba(138,156,182,0.15); }
 .pill.sem { color: #dff2ff; background: rgba(88,166,255,0.18); border: 1px solid rgba(88,166,255,0.35); }
 .pill.skel { color: #d6f7ff; background: rgba(56,217,245,0.14); border: 1px solid rgba(56,217,245,0.38); }
+.pill.macro { color: #f0e4ff; background: rgba(192,132,252,0.16); border: 1px solid rgba(192,132,252,0.44); }
 .pill.diff { color: var(--amber); background: rgba(255,184,77,0.16); border: 1px solid rgba(255,184,77,0.45); }
 
 /* Events Card */

@@ -271,8 +271,9 @@
       const samples = primaryId ? (state.kinematics[primaryId] || []) : [];
       const lastS = samples.length > 0 ? samples[samples.length - 1] : null;
       if (waveTargetEl) {
+        const tiltTxt = lastS && Number.isFinite(lastS.tilt) ? ` · θ=${Math.round(lastS.tilt)}°` : "";
         waveTargetEl.textContent = primaryId && lastS
-          ? `#${primaryId} · H=${lastS.h.toFixed(2)}m · drop=${lastS.drop.toFixed(2)}m · v=${lastS.v.toFixed(2)}m/s`
+          ? `#${primaryId} · H=${lastS.h.toFixed(2)}m · drop=${lastS.drop.toFixed(2)}m${tiltTxt}`
           : "当前无锁定目标";
       }
 
@@ -314,7 +315,7 @@
 
       ctx.fillStyle = "#8da5c4";
       ctx.font = "10px sans-serif";
-      ctx.fillText("高度 H (绿) · 落差 drop (黄) · 红虚线=低位门限 0.55m", padL + 2, 12);
+      ctx.fillText("高度 H (绿) · 落差 drop (黄) · 主轴倾角 θ (紫 0–90°) · 红线=0.55m", padL + 2, 12);
       ctx.fillText("垂向速度 v (青, ±4m/s) · 加速度 a (红, ±12m/s²)", padL + 2, midY + 12);
 
       ctx.save();
@@ -359,6 +360,9 @@
       };
       plotLine("#2ee59d", (s) => s.h, 0, 2.2, topY0, topY1);
       plotLine("#ffb84d", (s) => s.drop, 0, 2.2, topY0, topY1);
+      if (samples.some((s) => Number.isFinite(s.tilt))) {
+        plotLine("#c084fc", (s) => (Number.isFinite(s.tilt) ? s.tilt : 0), 0, 90, topY0, topY1);
+      }
       plotLine("#38d9f5", (s) => s.v, -4.0, 4.0, botY0, botY1);
       plotLine("#ff5470", (s) => s.a, -12.0, 12.0, botY0, botY1);
 
@@ -372,7 +376,8 @@
         ctx.moveTo(sx, topY0);
         ctx.lineTo(sx, botY1);
         ctx.stroke();
-        waveHoverEl.textContent = `样本 ${idx + 1}/${n} · H=${s.h.toFixed(2)}m · drop=${s.drop.toFixed(2)}m · v=${s.v.toFixed(2)} · a=${s.a.toFixed(1)} · ${Lib.fallStateInfo(s.state).shortLabel}`;
+        const thTxt = Number.isFinite(s.tilt) ? ` · θ=${Math.round(s.tilt)}°` : "";
+        waveHoverEl.textContent = `样本 ${idx + 1}/${n} · H=${s.h.toFixed(2)}m · drop=${s.drop.toFixed(2)}m${thTxt} · v=${s.v.toFixed(2)} · a=${s.a.toFixed(1)} · ${Lib.fallStateInfo(s.state).shortLabel}`;
         waveHoverEl.style.display = "block";
       } else if (waveHoverEl) {
         waveHoverEl.style.display = "none";
@@ -433,15 +438,16 @@
       );
       state.lastDagNodeCount = vm.nodes.length;
 
-      // Fixed clean 3-column SVG DAG layout (viewBox 560 x 146)
+      // Fixed clean 3-column SVG DAG layout (8 live nodes, viewBox 560 x 154)
       const pos = {
-        ingest_grid:   { x: 10,  y: 12,  w: 148, h: 48 },
-        preview_2d:    { x: 10,  y: 84,  w: 148, h: 46 },
-        cpp17_tracker: { x: 192, y: 12,  w: 168, h: 52 },
-        ground_env:    { x: 192, y: 84,  w: 168, h: 46 },
-        hr10_shadow:   { x: 394, y: 6,   w: 156, h: 40 },
-        hr09_shadow:   { x: 394, y: 53,  w: 156, h: 40 },
-        rgb_reference: { x: 394, y: 100, w: 156, h: 38 },
+        ingest_grid:   { x: 8,   y: 12,  w: 146, h: 50 },
+        preview_2d:    { x: 8,   y: 90,  w: 146, h: 48 },
+        cpp17_tracker: { x: 186, y: 12,  w: 166, h: 52 },
+        ground_env:    { x: 186, y: 90,  w: 166, h: 48 },
+        macro_body:    { x: 386, y: 3,   w: 166, h: 33 },
+        hr10_shadow:   { x: 386, y: 40,  w: 166, h: 33 },
+        hr09_shadow:   { x: 386, y: 77,  w: 166, h: 33 },
+        rgb_reference: { x: 386, y: 118, w: 166, h: 32 },
       };
 
       const nodeById = {};
@@ -449,15 +455,16 @@
       const selId = state.selectedArchNode || "cpp17_tracker";
 
       const edges = [
-        { from: "ingest_grid", to: "cpp17_tracker", d: "M 158 36 L 192 36", col: "#38d9f5", dash: "" },
-        { from: "ingest_grid", to: "preview_2d",    d: "M 84 60 L 84 84",   col: "#60a5fa", dash: "" },
-        { from: "cpp17_tracker", to: "ground_env",  d: "M 268 64 L 268 84", col: "#a78bfa", dash: "" },
-        { from: "ground_env", to: "cpp17_tracker",  d: "M 288 84 L 288 64", col: "#2ee59d", dash: "3,2" },
-        { from: "cpp17_tracker", to: "hr10_shadow", d: "M 360 28 C 378 28, 376 26, 394 26", col: "#f472b6", dash: "4,3" },
-        { from: "cpp17_tracker", to: "hr09_shadow", d: "M 360 44 C 378 44, 376 73, 394 73", col: "#ffb84d", dash: "4,3" },
+        { from: "ingest_grid", to: "cpp17_tracker", d: "M 154 37 L 186 37", col: "#38d9f5", dash: "" },
+        { from: "ingest_grid", to: "preview_2d",    d: "M 81 62 L 81 90",   col: "#60a5fa", dash: "" },
+        { from: "cpp17_tracker", to: "ground_env",  d: "M 262 64 L 262 90", col: "#a78bfa", dash: "" },
+        { from: "ground_env", to: "cpp17_tracker",  d: "M 282 90 L 282 64", col: "#2ee59d", dash: "3,2" },
+        { from: "cpp17_tracker", to: "macro_body",  d: "M 352 24 C 370 24, 368 19, 386 19", col: "#c084fc", dash: "" },
+        { from: "cpp17_tracker", to: "hr10_shadow", d: "M 352 38 C 370 38, 368 56, 386 56", col: "#f472b6", dash: "4,3" },
+        { from: "cpp17_tracker", to: "hr09_shadow", d: "M 352 50 C 370 50, 368 93, 386 93", col: "#ffb84d", dash: "4,3" },
       ];
 
-      let svg = `<svg class="arch-svg" viewBox="0 0 560 144" preserveAspectRatio="xMidYMid meet" role="img" aria-label="实时算法架构与数据流拓扑">
+      let svg = `<svg class="arch-svg" viewBox="0 0 560 154" preserveAspectRatio="xMidYMid meet" role="img" aria-label="实时算法架构与数据流拓扑">
         <defs>
           <marker id="arrP" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto"><path d="M0,1 L7,4 L0,7 Z" fill="#38d9f5"/></marker>
           <marker id="arrS" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto"><path d="M0,1 L7,4 L0,7 Z" fill="#ffb84d"/></marker>
@@ -465,11 +472,11 @@
 
       for (const e of edges) {
         const mkEnd = e.dash ? "url(#arrS)" : "url(#arrP)";
-        svg += `<path d="${e.d}" fill="none" stroke="${e.col}" stroke-width="1.6" ${e.dash ? `stroke-dasharray="${e.dash}"` : ""} marker-end="${mkEnd}" opacity="0.85"/>`;
+        svg += `<path d="${e.d}" fill="none" stroke="${e.col}" stroke-width="1.5" ${e.dash ? `stroke-dasharray="${e.dash}"` : ""} marker-end="${mkEnd}" opacity="0.85"/>`;
       }
 
       // Isolation barrier line above RGB node
-      svg += `<line x1="392" y1="96" x2="552" y2="96" stroke="#ff5470" stroke-width="1" stroke-dasharray="3,3" opacity="0.7"/>`;
+      svg += `<line x1="384" y1="114" x2="554" y2="114" stroke="#ff5470" stroke-width="1" stroke-dasharray="3,3" opacity="0.7"/>`;
 
       for (const id of Object.keys(pos)) {
         const p = pos[id];
@@ -479,6 +486,7 @@
         let stroke = "#34527a";
         let fill = "#101c30";
         if (n.status === "alert") { stroke = "#ff5470"; fill = "rgba(126,16,40,0.55)"; }
+        else if (id === "macro_body") { stroke = "#c084fc"; fill = "rgba(32,18,52,0.58)"; }
         else if (n.group === "primary") { stroke = "#2ee59d"; }
         else if (n.group === "shadow") { stroke = n.status === "active" ? "#f472b6" : "#4b5f7a"; }
         else if (n.group === "isolated") { stroke = "#ff5470"; fill = "rgba(38,16,28,0.65)"; }
@@ -486,11 +494,13 @@
 
         const msTxt = n.ms != null ? `${n.ms.toFixed(1)}ms` : (n.group === "isolated" ? "隔离" : "--");
         const badgeCol = n.status === "alert" ? "#ff5470" : (n.status === "standby" ? "#8499b5" : "#38d9f5");
+        const yTitle = p.h <= 34 ? p.y + 13 : p.y + 16;
+        const ySub = p.h <= 34 ? p.y + p.h - 6 : p.y + p.h - 8;
         svg += `<g class="arch-node" data-node="${id}" style="cursor:pointer">
           <rect x="${p.x}" y="${p.y}" width="${p.w}" height="${p.h}" rx="6" fill="${fill}" stroke="${stroke}" stroke-width="${isSel ? 2 : 1.2}" ${n.group === "shadow" || n.group === "isolated" ? 'stroke-dasharray="4,2"' : ""}/>
-          <text x="${p.x + 8}" y="${p.y + 15}" fill="#eef5ff" font-size="10.5" font-weight="700">${Lib.escapeHtml(n.short)}</text>
-          <text x="${p.x + p.w - 7}" y="${p.y + 15}" text-anchor="end" fill="${badgeCol}" font-size="10" font-family="monospace" font-weight="700">${Lib.escapeHtml(msTxt)}</text>
-          <text x="${p.x + 8}" y="${p.y + p.h - 8}" fill="#9ab0cc" font-size="9">${Lib.escapeHtml(n.detail.slice(0, 22))}</text>
+          <text x="${p.x + 7}" y="${yTitle}" fill="#eef5ff" font-size="10" font-weight="700">${Lib.escapeHtml(n.short)}</text>
+          <text x="${p.x + p.w - 6}" y="${yTitle}" text-anchor="end" fill="${badgeCol}" font-size="9.5" font-family="monospace" font-weight="700">${Lib.escapeHtml(msTxt)}</text>
+          <text x="${p.x + 7}" y="${ySub}" fill="#9ab0cc" font-size="8.5">${Lib.escapeHtml(n.detail.slice(0, 23))}</text>
         </g>`;
       }
       svg += "</svg>";
@@ -523,6 +533,7 @@
       const stages = [
         { k: "点云网格解码 (C++17 LUT)", v: tm.decode_p50_ms, col: "#38d9f5" },
         { k: "C++17 多人追踪与规则链", v: tm.tracker_p50_ms, col: "#2ee59d" },
+        { k: "物理宏体态 (3锚点+主轴椭球)", v: tm.macro_p50_ms, col: "#c084fc" },
         { k: "静态 3D 环境建模", v: tm.env_p50_ms, col: "#a78bfa" },
         { k: "2D 深度热图编码", v: tm.preview_p50_ms, col: "#60a5fa" },
         { k: "HR-09 体素 RF51 影子", v: tm.hr09_p50_ms, col: "#ffb84d" },

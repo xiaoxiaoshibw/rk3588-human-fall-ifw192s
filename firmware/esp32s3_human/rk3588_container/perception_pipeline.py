@@ -18,9 +18,10 @@ import time
 
 import numpy as np
 
+from macro_body_pose import map_macro_posture_to_3class
 from world_leveling import STAGE_REFINED_PLANE
 
-VALID_SEMANTIC_SOURCES = ("auto", "hr10", "hr09", "geom")
+VALID_SEMANTIC_SOURCES = ("auto", "hr10", "hr09", "macro_body", "geom")
 
 
 def decode_track_voxels(tracks):
@@ -44,30 +45,68 @@ def decode_track_voxels(tracks):
 
 
 def annotate_dual_shadow_consensus(tracks, semantic_source_pref="auto"):
-    """Attach strictly read-only dual-shadow agreement/conflict metadata without mutating C++17 fields."""
+    """Attach strictly read-only multi-source posture consensus & primary display fields per track.
+
+    Hard contracts:
+      - NEVER mutates C++17 `fall_state` / `fall_reason` / `id` / `bbox` / `world_xyz_m`.
+      - Preserves raw 4-class `macro_posture_label` and legacy `hr09_*` / `hr10_*` fields.
+      - Unified 3-class posture comparison (`posture_consensus`) across active sources.
+      - `auto` keeps ML-first priority; falls back to `macro_body` ONLY when neither ML shadow
+        provides a valid posture on that track.
+      - Physical `macro_collapse_score` NEVER populates ML `posture_probs` / `fall_event_prob`,
+        and NEVER increments `fall_consensus.agree_count`.
+    """
     pref = semantic_source_pref if semantic_source_pref in VALID_SEMANTIC_SOURCES else "auto"
     for tr in tracks:
-        h09_lbl = tr.get("hr09_posture_label")
-        h10_lbl = tr.get("hr10_posture_label")
+        h09_raw = tr.get("hr09_posture_label")
+        h10_raw = tr.get("hr10_posture_label")
+        h09_lbl = h09_raw if (h09_raw and h09_raw != "unknown") else None
+        h10_lbl = h10_raw if (h10_raw and h10_raw != "unknown") else None
         h09_st = tr.get("hr09_fall_candidate_state")
         h10_st = tr.get("hr10_fall_candidate_state")
         fov_guard = bool(tr.get("hr10_fov_edge_truncated", False))
 
+        mb_raw = tr.get("macro_posture_label")
+        if mb_raw is None and isinstance(tr.get("macro_body"), dict):
+            mb_raw = tr["macro_body"].get("posture_label")
+        mb_3cls = map_macro_posture_to_3class(mb_raw)
+        tr["macro_posture_3class"] = mb_3cls
+
+        # Legacy dual-shadow consensus field (backward compatible)
         if h09_lbl and h10_lbl:
             consensus = "agree" if h09_lbl == h10_lbl else "conflict"
         elif h10_lbl:
             consensus = "hr10_only"
         elif h09_lbl:
             consensus = "hr09_only"
+        elif mb_3cls:
+            consensus = "macro_only"
         else:
             consensus = "geom_only"
+
+        # Unified 3-class posture consensus across all active sources (HR-10, HR-09, MacroBody)
+        active_3cls = []
+        if h10_lbl:
+            active_3cls.append(h10_lbl)
+        if h09_lbl:
+            active_3cls.append(h09_lbl)
+        if mb_3cls:
+            active_3cls.append(mb_3cls)
+        if len(active_3cls) >= 2:
+            posture_consensus = "agree" if len(set(active_3cls)) == 1 else "conflict"
+        elif len(active_3cls) == 1:
+            posture_consensus = "single_source"
+        else:
+            posture_consensus = "none"
 
         cpp_fall = tr.get("fall_state") == "FALL_SUSPECTED"
         h09_fall = h09_st == "fall_candidate_active"
         h10_fall = h10_st == "fall_candidate_active"
+        # Physical collapse score NEVER increments fall_consensus.agree_count
         agree_cnt = int(cpp_fall) + int(h09_fall) + int(h10_fall)
 
         tr["semantic_consensus"] = consensus
+        tr["posture_consensus"] = posture_consensus
         tr["fall_consensus"] = {
             "cpp": cpp_fall,
             "hr09": h09_fall,
@@ -76,22 +115,63 @@ def annotate_dual_shadow_consensus(tracks, semantic_source_pref="auto"):
             "agree_count": agree_cnt,
         }
 
-        # Apply explicit read-only display preference when caller selects hr10 / hr09 / geom
-        if pref == "hr10" and h10_lbl is not None:
+        # Deterministic per-track display source resolution (identical to human_s3_lib.js resolveSemanticDisplay)
+        chosen_src = "geom"
+        if pref == "geom":
+            chosen_src = "geom"
+        elif pref == "macro_body":
+            chosen_src = "macro_body" if mb_3cls else "geom"
+        elif pref == "hr10":
+            chosen_src = "hr10" if h10_lbl else "geom"
+        elif pref == "hr09":
+            chosen_src = "hr09" if h09_lbl else "geom"
+        else:
+            # auto: preserve ML-first priority; fall back to macro_body ONLY when neither ML shadow is usable
+            if h10_lbl and h09_lbl:
+                c10 = tr.get("hr10_posture_confidence")
+                c09 = tr.get("hr09_posture_confidence")
+                c10_f = float(c10) if c10 is not None else 0.0
+                c09_f = float(c09) if c09 is not None else 0.0
+                if h10_lbl != h09_lbl and c10_f >= c09_f:
+                    chosen_src = "hr10"
+                else:
+                    chosen_src = "hr09"
+            elif h10_lbl:
+                chosen_src = "hr10"
+            elif h09_lbl:
+                chosen_src = "hr09"
+            elif mb_3cls:
+                chosen_src = "macro_body"
+            else:
+                chosen_src = "geom"
+
+        if chosen_src == "hr10":
             tr["semantic_label"] = h10_lbl
             tr["semantic_confidence"] = tr.get("hr10_posture_confidence")
             tr["posture_probs"] = tr.get("hr10_posture_probs")
             tr["fall_event_prob"] = tr.get("hr10_fall_event_prob")
             tr["fall_candidate_state"] = h10_st
             tr["semantic_source"] = "hr10"
-        elif pref == "hr09" and h09_lbl is not None:
+        elif chosen_src == "hr09":
             tr["semantic_label"] = h09_lbl
             tr["semantic_confidence"] = tr.get("hr09_posture_confidence")
             tr["posture_probs"] = tr.get("hr09_posture_probs")
             tr["fall_event_prob"] = tr.get("hr09_fall_event_prob")
             tr["fall_candidate_state"] = h09_st
             tr["semantic_source"] = "hr09"
-        elif pref == "geom":
+        elif chosen_src == "macro_body":
+            tr["semantic_label"] = mb_3cls
+            tr["semantic_confidence"] = None
+            tr["posture_probs"] = None
+            tr["fall_event_prob"] = None
+            tr["fall_candidate_state"] = None
+            tr["semantic_source"] = "macro_body"
+        else:
+            tr["semantic_label"] = None
+            tr["semantic_confidence"] = None
+            tr["posture_probs"] = None
+            tr["fall_event_prob"] = None
+            tr["fall_candidate_state"] = None
             tr["semantic_source"] = "geom"
 
 
@@ -109,6 +189,7 @@ def step_perception_frame(
     recv_wall_ms=None,
     recv_mono_ms=None,
     preview_encoder=None,
+    macro_body_sidecar=None,
     hr09_sidecar=None,
     hr10_sidecar=None,
     fast_forward=False,
@@ -117,7 +198,7 @@ def step_perception_frame(
     playback_info=None,
     semantic_source_pref="auto",
 ):
-    """Run one unified frame through C++17 tracker + SilentGroundRefiner + StaticEnvVoxelMapper + optional 2D preview, HR-09 & HR-10 shadow."""
+    """Run one unified frame through C++17 tracker + SilentGroundRefiner + StaticEnvVoxelMapper + optional 2D preview, MacroBody, HR-09 & HR-10 shadow."""
     step_res = tracker.step(cells, dt_sec=dt_sec, extract_human_voxels=True)
     tracker_ms = step_res["tracker_ms"]
 
@@ -171,15 +252,26 @@ def step_perception_frame(
         else (float(step_res.get("frame_index", 0)) * max(0.01, float(dt_sec)))
     )
 
-    # Decode human voxels ONCE and share across HR-09 and HR-10 shadow sidecars
+    # Decode human voxels ONCE and share across MacroBody, HR-09, and HR-10 read-only sidecars
     need_vox = bool(
         tracks
         and (
-            (hr09_sidecar is not None and hr09_sidecar.enabled)
+            (macro_body_sidecar is not None and macro_body_sidecar.enabled)
+            or (hr09_sidecar is not None and hr09_sidecar.enabled)
             or (hr10_sidecar is not None and hr10_sidecar.enabled)
         )
     )
     decoded_voxels = decode_track_voxels(tracks) if need_vox else None
+
+    macro_summary = None
+    macro_ms = 0.0
+    if macro_body_sidecar is not None:
+        macro_summary = macro_body_sidecar.annotate_tracks(
+            tracks,
+            eff_stamp,
+            decoded_voxels=decoded_voxels,
+        )
+        macro_ms = float(macro_summary.get("macro_ms", 0.0) or 0.0)
 
     hr09_summary = None
     hr09_ms = 0.0
@@ -205,11 +297,17 @@ def step_perception_frame(
         )
         hr10_ms = float(hr10_summary.get("shadow_ms", 0.0) or 0.0)
 
-    if tracks and (hr09_sidecar is not None or hr10_sidecar is not None):
+    if tracks and (macro_body_sidecar is not None or hr09_sidecar is not None or hr10_sidecar is not None):
         annotate_dual_shadow_consensus(tracks, semantic_source_pref=semantic_source_pref)
 
     total_ms = round(
-        float(decode_ms) + float(tracker_ms) + float(env_ms) + float(preview_ms) + float(hr09_ms) + float(hr10_ms),
+        float(decode_ms)
+        + float(tracker_ms)
+        + float(env_ms)
+        + float(preview_ms)
+        + float(macro_ms)
+        + float(hr09_ms)
+        + float(hr10_ms),
         3,
     )
 
@@ -234,6 +332,7 @@ def step_perception_frame(
         "tracker_ms": tracker_ms,
         "env_ms": env_ms,
         "preview_ms": preview_ms,
+        "macro_ms": macro_ms,
         "hr09_ms": hr09_ms,
         "hr10_ms": hr10_ms,
         "latency_ms": total_ms,
@@ -242,6 +341,7 @@ def step_perception_frame(
             "tracker_ms": tracker_ms,
             "env_ms": env_ms,
             "preview_ms": preview_ms,
+            "macro_ms": macro_ms,
             "hr09_ms": hr09_ms,
             "hr10_ms": hr10_ms,
             "total_ms": total_ms,
@@ -255,6 +355,8 @@ def step_perception_frame(
     }
     if preview_2d is not None:
         frame["preview_2d"] = preview_2d
+    if macro_summary is not None:
+        frame["macro_body"] = macro_summary
     if hr09_summary is not None:
         frame["hr09_shadow"] = hr09_summary
     if hr10_summary is not None:
@@ -280,6 +382,7 @@ def process_cloud_payload(
     ground_refiner=None,
     env_mapper=None,
     preview_encoder=None,
+    macro_body_sidecar=None,
     hr09_sidecar=None,
     hr10_sidecar=None,
     semantic_source_pref="auto",
@@ -306,6 +409,7 @@ def process_cloud_payload(
         recv_wall_ms=recv_wall_ms,
         recv_mono_ms=recv_mono_ms,
         preview_encoder=preview_encoder,
+        macro_body_sidecar=macro_body_sidecar,
         hr09_sidecar=hr09_sidecar,
         hr10_sidecar=hr10_sidecar,
         stamp_s=stamp_s,
@@ -326,6 +430,7 @@ def build_architecture_descriptor(hub):
     device = h.get("device") or {}
     plane = h.get("plane") or {}
     env_map = h.get("env_map") or {}
+    macro = h.get("macro_body") or {}
     hr09 = h.get("hr09_shadow") or {}
     hr10 = h.get("hr10_shadow") or {}
 
@@ -336,6 +441,7 @@ def build_architecture_descriptor(hub):
         tracker_p95 = _ring_pct(hub._tracker_ms_ring, 95.0)
         env_p50 = _ring_pct(hub._env_ms_ring, 50.0)
         preview_p50 = _ring_pct(hub._preview_ms_ring, 50.0)
+        macro_p50 = _ring_pct(getattr(hub, "_macro_ms_ring", ()), 50.0)
         hr09_p50 = _ring_pct(hub._hr09_ms_ring, 50.0)
         hr10_p50 = _ring_pct(hub._hr10_ms_ring, 50.0)
         total_p50 = _ring_pct(hub._total_ms_ring, 50.0)
@@ -415,6 +521,18 @@ def build_architecture_descriptor(hub):
             "detail": "轻量化深度图旁路编码",
         },
         {
+            "id": "macro_body",
+            "title": "物理宏体态引擎 (3锚点 + 主轴倾角 + 3D椭球)",
+            "short": "物理宏体态",
+            "group": "primary",
+            "status": "active" if macro.get("enabled") else "standby",
+            "last_ms": metrics.get("last_macro_ms"),
+            "p50_ms": macro_p50,
+            "impl": "macro_body_pose.py (纯物理 PCA 主轴 + 3锚点 + 身高记忆 · 零训练)",
+            "detail": "活跃体态 {} · 零肢体臆测 · confirmed=false".format(macro.get("active_bodies") or 0),
+            "read_only_shadow": True,
+        },
+        {
             "id": "hr09_shadow",
             "title": "HR-09 v2 体素 RF51 姿态/时序影子",
             "short": "HR-09 影子",
@@ -461,6 +579,7 @@ def build_architecture_descriptor(hub):
         {"from": "ingest_grid", "to": "preview_2d", "label": "2x 深度图", "kind": "aux"},
         {"from": "cpp17_tracker", "to": "ground_env", "label": "静态点/体素", "kind": "primary"},
         {"from": "ground_env", "to": "cpp17_tracker", "label": "世界地平面反馈", "kind": "feedback"},
+        {"from": "cpp17_tracker", "to": "macro_body", "label": "锁定体素(共享解码)", "kind": "primary"},
         {"from": "cpp17_tracker", "to": "hr09_shadow", "label": "锁定体素(共享解码)", "kind": "shadow"},
         {"from": "cpp17_tracker", "to": "hr10_shadow", "label": "锁定体素 + FOV框", "kind": "shadow"},
     ]
@@ -488,6 +607,7 @@ def build_architecture_descriptor(hub):
             "real_human_mpjpe_mm": "UNKNOWN",
             "rk3588_board_latency_ms": "UNKNOWN",
             "camera_enters_algorithm": False,
+            "macro_mutates_rule_chain": False,
             "hr09_mutates_rule_chain": False,
             "hr10_mutates_rule_chain": False,
             "data_dir_read_only": True,

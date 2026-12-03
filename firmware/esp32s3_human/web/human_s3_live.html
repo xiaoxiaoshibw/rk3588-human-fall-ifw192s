@@ -103,14 +103,20 @@
               <button type="button" id="btnSnapshot" title="保存当前 3D 画面截图 PNG (快捷键 S)">截图</button>
             </div>
 
-            <div class="hud-group" role="group" aria-label="体素着色与环境管理">
+            <div class="hud-group" role="group" aria-label="体态视图、着色与环境管理">
+              <div class="tab-group" id="bodyVizGroup" title="切换单雷达 3D 体态表示：物理主轴椭球(推荐) / HR-10 15关节骨架 / 叠加对比">
+                <button type="button" class="tab-btn active" data-viz="macro" aria-pressed="true">主轴</button>
+                <button type="button" class="tab-btn" data-viz="skel15" aria-pressed="false">骨架</button>
+                <button type="button" class="tab-btn" data-viz="both" aria-pressed="false">叠加</button>
+              </div>
+              <span class="hud-sep" role="separator" aria-orientation="vertical"></span>
               <div class="tab-group" id="voxelColorGroup" title="3D 人体体素着色方式">
                 <button type="button" class="tab-btn active" data-color="state" aria-pressed="true">状态色</button>
                 <button type="button" class="tab-btn" data-color="height" aria-pressed="false">高度色</button>
                 <button type="button" class="tab-btn" data-color="semantic" aria-pressed="false">语义色</button>
               </div>
               <span class="hud-sep" role="separator" aria-orientation="vertical"></span>
-              <button id="btnLayers" type="button" aria-pressed="false" aria-expanded="false" aria-controls="layerPopover" title="精细开关地面/墙体/家具/人体/包围盒/尾迹等图层">图层 ▾</button>
+              <button id="btnLayers" type="button" aria-pressed="false" aria-expanded="false" aria-controls="layerPopover" title="精细开关地面/墙体/家具/人体/物理主轴/骨架/包围盒/尾迹等图层">图层 ▾</button>
               <button id="btnEnvRebuild" type="button" class="warn-btn">重建</button>
               <button id="btnEnvFreeze" type="button" aria-pressed="false">冻结</button>
               <button id="btnEnvSave" type="button" class="primary">保存</button>
@@ -128,7 +134,8 @@
               <label><input id="layWall" type="checkbox" checked>墙体体素</label>
               <label><input id="layFurn" type="checkbox" checked>家具/静物</label>
               <label><input id="layHuman" type="checkbox" checked>人体 3D 体素</label>
-              <label><input id="laySkeleton" type="checkbox" checked>3D 骨架 (SKEL15)</label>
+              <label><input id="layMacroBody" type="checkbox" checked>物理主轴椭球</label>
+              <label><input id="laySkeleton" type="checkbox">3D 骨架 (SKEL15)</label>
               <label><input id="layBbox" type="checkbox" checked>3D 包围盒</label>
               <label><input id="layTrail" type="checkbox" checked>运动尾迹</label>
               <label><input id="layRing" type="checkbox" checked>地面投影环</label>
@@ -176,6 +183,7 @@
               <span><i class="swatch" style="background:#2ee59d"></i>直立</span>
               <span><i class="swatch" style="background:#ffb84d"></i>下降/坐蹲</span>
               <span><i class="swatch" style="background:#ff5470"></i>疑似跌倒</span>
+              <span><i class="swatch" style="background:#c084fc"></i>主轴椭球</span>
               <span><i class="swatch" style="background:#ffd166"></i>SKEL15 骨架</span>
             </div>
             <div class="legend-row hide-sm">
@@ -250,6 +258,7 @@
             <div class="perf-bar-track">
               <div id="segDecode" class="perf-seg decode" style="width:0%"></div>
               <div id="segTracker" class="perf-seg tracker" style="width:0%"></div>
+              <div id="segMacro" class="perf-seg macro" style="width:0%"></div>
               <div id="segEnv" class="perf-seg env" style="width:0%"></div>
               <div id="segPreview" class="perf-seg preview" style="width:0%"></div>
               <div id="segHr09" class="perf-seg hr09" style="width:0%"></div>
@@ -258,6 +267,7 @@
             <div class="perf-grid mono">
               <div class="perf-kv"><span class="pk">解码 LUT</span><span class="pv" id="mMat">-</span></div>
               <div class="perf-kv"><span class="pk">C++17 核心</span><span class="pv" id="mTrk">-</span></div>
+              <div class="perf-kv"><span class="pk">物理宏体态</span><span class="pv" id="mMacroMs">-</span></div>
               <div class="perf-kv"><span class="pk">3D 静态环境</span><span class="pv" id="mEnvMs">-</span></div>
               <div class="perf-kv"><span class="pk">2D 距离热力图</span><span class="pv" id="mPrevMs">-</span></div>
               <div class="perf-kv"><span class="pk">HR-09 影子</span><span class="pv" id="mHr09Ms">-</span></div>
@@ -276,10 +286,11 @@
         <div class="card-head">
           <strong id="inspTitle">状态侦测与跌倒状态机</strong>
           <div class="card-head-right">
-            <select id="selSemSource" class="mini sem-src-sel" aria-label="语义显示来源" title="切换主概率条的只读语义视图（绝不改写 C++17 规则链）">
+            <select id="selSemSource" class="mini sem-src-sel" aria-label="语义显示来源" title="切换主姿态视图的只读来源（绝不改写 C++17 规则链）">
               <option value="auto" selected>语义:自动</option>
               <option value="hr10">HR-10 骨架</option>
               <option value="hr09">HR-09 RF51</option>
+              <option value="macro_body">物理宏体态</option>
               <option value="geom">纯几何</option>
             </select>
             <span id="inspBadge" class="badge">等待目标</span>
@@ -294,6 +305,7 @@
           <div id="postureBars" class="posture-bars">
             <div class="empty" style="padding:8px 4px">走入雷达视野或选择演示场景后，实时展示姿态概率与跌倒状态机</div>
           </div>
+          <div id="macroBodyStrip" class="macro-body-strip mono" style="display:none"></div>
           <div id="hr10SkelStrip" class="hr10-skel-strip mono" style="display:none"></div>
           <div id="dualShadowStrip" class="dual-shadow-strip mono" style="display:none"></div>
           <div class="inspector-meta-stack mono">

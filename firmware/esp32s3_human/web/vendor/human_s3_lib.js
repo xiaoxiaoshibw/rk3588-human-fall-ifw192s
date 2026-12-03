@@ -52,6 +52,14 @@
     unknown: "影子模型未激活",
   };
 
+  const MACRO_POSTURE_INFO = {
+    upright: { label: "直立姿态", shortLabel: "直立", css: "#2ee59d", hex: 0x2ee59d },
+    bend_forward: { label: "前倾弯腰", shortLabel: "弯腰前倾", css: "#ffb84d", hex: 0xffb84d },
+    sit_squat: { label: "坐姿 / 蹲姿", shortLabel: "坐蹲", css: "#38d9f5", hex: 0x38d9f5 },
+    lying_low: { label: "倒地 / 水平贴地", shortLabel: "水平贴地", css: "#ff5470", hex: 0xff4d6d },
+    unknown: { label: "宏体态待估", shortLabel: "待估", css: "#8a9cb6", hex: 0x8a9cb6 },
+  };
+
   // SKEL15 14-bone anatomical color palette (matches ML/src/hr10_skel15.py SKEL15_BONES order)
   const SKEL15_BONE_HEX = [
     0xffd166, // 0: pelvis -> chest (spine)
@@ -176,6 +184,64 @@
     return 0x38d9f5;
   }
 
+  function mapMacroPostureTo3Class(rawLabel) {
+    if (rawLabel === "lying_low") return "low_on_floor";
+    if (rawLabel === "bend_forward" || rawLabel === "sit_squat") return "sit_squat_bend";
+    if (rawLabel === "upright") return "upright";
+    return null;
+  }
+
+  function semanticSourceLabelZh(src) {
+    if (src === "hr10") return "HR-10 骨架";
+    if (src === "hr09") return "HR-09 RF51";
+    if (src === "macro_body") return "物理宏体态";
+    return "纯几何";
+  }
+
+  function macroPostureInfo(label) {
+    if (!label) return MACRO_POSTURE_INFO.unknown;
+    return MACRO_POSTURE_INFO[label] || MACRO_POSTURE_INFO.unknown;
+  }
+
+  function tiltColorHex(tiltDeg) {
+    const deg = Number(tiltDeg);
+    if (!Number.isFinite(deg)) return 0x38d9f5;
+    if (deg >= 58.0) return 0xff4d6d;
+    if (deg >= 26.0) return 0xffb84d;
+    return 0x2ee59d;
+  }
+
+  function summarizeMacroBody(track) {
+    const mb = track && track.macro_body && typeof track.macro_body === "object" ? track.macro_body : null;
+    if (!mb || !Array.isArray(mb.head_xyz) || !Array.isArray(mb.torso_xyz) || !Array.isArray(mb.base_xyz)) {
+      return { active: false };
+    }
+    const rawLbl = mb.posture_label || "unknown";
+    const info = macroPostureInfo(rawLbl);
+    const posture3Class = mb.posture_3class || mapMacroPostureTo3Class(rawLbl);
+    return {
+      active: true,
+      tiltDeg: Number.isFinite(mb.tilt_deg) ? mb.tilt_deg : 0.0,
+      tiltVelDps: Number.isFinite(mb.tilt_vel_dps) ? mb.tilt_vel_dps : 0.0,
+      peakTiltVelDps: Number.isFinite(mb.peak_tilt_vel_dps) ? mb.peak_tilt_vel_dps : 0.0,
+      postureLabel: rawLbl,
+      posture3Class,
+      postureShort: info.shortLabel,
+      postureCss: info.css,
+      heightM: Number.isFinite(mb.locked_height_m) ? mb.locked_height_m : null,
+      heightLocked: Boolean(mb.height_locked),
+      heightRatio: Number.isFinite(mb.height_ratio) ? mb.height_ratio : null,
+      floorRatio: Number.isFinite(mb.floor_contact_ratio) ? mb.floor_contact_ratio : 0.0,
+      elongation: Number.isFinite(mb.elongation) ? mb.elongation : 0.0,
+      horizMajorSpanM: Number.isFinite(mb.horiz_major_span_m) ? mb.horiz_major_span_m : null,
+      hvAspectRatio: Number.isFinite(mb.hv_aspect_ratio) ? mb.hv_aspect_ratio : null,
+      collapseScore: Number.isFinite(mb.collapse_score) ? mb.collapse_score : 0.0,
+      fovTruncated: Boolean(mb.fov_truncated),
+      observabilityOk: mb.observability_ok !== false,
+      observabilityReason: mb.observability_reason || "ok",
+    };
+  }
+
   function summarizeSkeletonTrack(track) {
     if (!track || typeof track !== "object") {
       return { active: false, vertices: 0, bones: 0, heightM: null, locked: false, visMean: null };
@@ -268,13 +334,18 @@
     return (r << 16) | (g << 8) | b;
   }
 
-  function resolveVoxelColorHex(track, colorMode, wzM) {
+  function resolveVoxelColorHex(track, colorMode, wzM, semanticPref) {
     if (colorMode === "height") {
       return heightGradientHex(wzM);
     }
     if (colorMode === "semantic") {
-      if (track && track.semantic_label && track.semantic_label !== "unknown") {
-        return semanticInfo(track.semantic_label).hex;
+      const lbl = semanticPref
+        ? resolveSemanticDisplay(track, semanticPref).primaryLabel
+        : (track && track.semantic_label && track.semantic_label !== "unknown"
+            ? track.semantic_label
+            : resolveSemanticDisplay(track, "auto").primaryLabel);
+      if (lbl && lbl !== "unknown") {
+        return semanticInfo(lbl).hex;
       }
       const act = inferKinematicActivity(track);
       if (act.code === "fall_suspected") return 0xff4d6d;
@@ -402,7 +473,9 @@
         primarySource: "geom",
         hr09: null,
         hr10: null,
+        macro: null,
         consensus: "geom_only",
+        postureConsensus: "none",
         fovGuarded: false,
       };
     }
@@ -428,32 +501,89 @@
         }
       : null;
 
-    let consensus = track.semantic_consensus || null;
-    if (!consensus) {
-      if (hr09 && hr10) consensus = hr09.label === hr10.label ? "agree" : "conflict";
-      else if (hr10) consensus = "hr10_only";
-      else if (hr09) consensus = "hr09_only";
-      else consensus = "geom_only";
+    const mbRaw =
+      track.macro_posture_label != null
+        ? track.macro_posture_label
+        : (track.macro_body && typeof track.macro_body === "object" ? track.macro_body.posture_label : null);
+    const mb3 = mapMacroPostureTo3Class(mbRaw);
+    const mbObj = track.macro_body && typeof track.macro_body === "object" ? track.macro_body : null;
+    const macro = mb3
+      ? {
+          label: mb3,
+          rawLabel: mbRaw,
+          rawShort: macroPostureInfo(mbRaw).shortLabel,
+          conf: null,
+          probs: null,
+          fallProb: null,
+          fallState: "unknown",
+          tiltDeg: mbObj && Number.isFinite(mbObj.tilt_deg) ? mbObj.tilt_deg : (Number.isFinite(track.macro_tilt_deg) ? track.macro_tilt_deg : null),
+          observabilityOk: mbObj ? mbObj.observability_ok !== false : true,
+          observabilityReason: mbObj ? (mbObj.observability_reason || "ok") : "ok",
+        }
+      : null;
+
+    // Legacy dual-shadow consensus field
+    let consensus = null;
+    if (hr09 && hr10) consensus = hr09.label === hr10.label ? "agree" : "conflict";
+    else if (hr10) consensus = "hr10_only";
+    else if (hr09) consensus = "hr09_only";
+    else if (macro) consensus = "macro_only";
+    else consensus = "geom_only";
+
+    // Unified 3-class posture consensus across all active sources (HR-10, HR-09, MacroBody)
+    const activeLabels = [];
+    if (hr10) activeLabels.push(hr10.label);
+    if (hr09) activeLabels.push(hr09.label);
+    if (macro) activeLabels.push(macro.label);
+    let postureConsensus = "none";
+    if (activeLabels.length >= 2) {
+      const first = activeLabels[0];
+      postureConsensus = activeLabels.every((l) => l === first) ? "agree" : "conflict";
+    } else if (activeLabels.length === 1) {
+      postureConsensus = "single_source";
     }
 
+    // Deterministic per-track source selection (matches perception_pipeline.py annotate_dual_shadow_consensus)
     let chosen = null;
     let chosenSource = "geom";
     if (mode === "geom") {
       chosen = null;
       chosenSource = "geom";
-    } else if (mode === "hr10" && hr10) {
-      chosen = hr10;
-      chosenSource = "hr10";
-    } else if (mode === "hr09" && hr09) {
-      chosen = hr09;
-      chosenSource = "hr09";
-    } else {
-      // Auto mode: prefer HR-10 3D skeleton posture when both shadows disagree and HR-10 is confident,
-      // otherwise use whichever shared semantic_label is active (preserving fallback cleanly).
-      if (hr10 && hr09 && hr10.label !== hr09.label && (hr10.conf || 0) >= (hr09.conf || 0)) {
+    } else if (mode === "macro_body") {
+      if (macro) {
+        chosen = macro;
+        chosenSource = "macro_body";
+      }
+    } else if (mode === "hr10") {
+      if (hr10) {
         chosen = hr10;
         chosenSource = "hr10";
-      } else if (track.semantic_label && track.semantic_label !== "unknown") {
+      }
+    } else if (mode === "hr09") {
+      if (hr09) {
+        chosen = hr09;
+        chosenSource = "hr09";
+      }
+    } else {
+      // Auto mode: keep ML-first priority; fall back to macro_body ONLY when neither ML shadow has a valid posture
+      if (hr10 && hr09) {
+        if (hr10.label !== hr09.label && (hr10.conf || 0) >= (hr09.conf || 0)) {
+          chosen = hr10;
+          chosenSource = "hr10";
+        } else {
+          chosen = hr09;
+          chosenSource = "hr09";
+        }
+      } else if (hr10) {
+        chosen = hr10;
+        chosenSource = "hr10";
+      } else if (hr09) {
+        chosen = hr09;
+        chosenSource = "hr09";
+      } else if (macro) {
+        chosen = macro;
+        chosenSource = "macro_body";
+      } else if (track.semantic_label && track.semantic_label !== "unknown" && track.semantic_source !== "geom") {
         chosen = {
           label: track.semantic_label,
           conf: Number.isFinite(track.semantic_confidence) ? track.semantic_confidence : null,
@@ -461,26 +591,22 @@
           fallProb: Number.isFinite(track.fall_event_prob) ? track.fall_event_prob : null,
           fallState: track.fall_candidate_state || "posture_only",
         };
-        chosenSource = track.semantic_source || (hr09 ? "hr09" : "hr10");
-      } else if (hr10) {
-        chosen = hr10;
-        chosenSource = "hr10";
-      } else if (hr09) {
-        chosen = hr09;
-        chosenSource = "hr09";
+        chosenSource = track.semantic_source || "geom";
       }
     }
 
     return {
       primaryLabel: chosen ? chosen.label : null,
-      primaryConf: chosen ? chosen.conf : null,
-      primaryProbs: chosen ? chosen.probs : null,
-      primaryFallProb: chosen ? chosen.fallProb : null,
-      primaryFallState: chosen ? chosen.fallState : "unknown",
+      primaryConf: chosen && chosenSource !== "macro_body" ? chosen.conf : null,
+      primaryProbs: chosen && chosenSource !== "macro_body" ? chosen.probs : null,
+      primaryFallProb: chosen && chosenSource !== "macro_body" ? chosen.fallProb : null,
+      primaryFallState: chosen && chosenSource !== "macro_body" ? chosen.fallState : "unknown",
       primarySource: chosenSource,
       hr09,
       hr10,
+      macro,
       consensus,
+      postureConsensus,
       fovGuarded: Boolean(track.hr10_fov_edge_truncated),
     };
   }
@@ -556,19 +682,23 @@
     const trackerMs = Number.isFinite(stg.tracker_ms) ? stg.tracker_ms : (Number(f.tracker_ms) || 0);
     const envMs = Number.isFinite(stg.env_ms) ? stg.env_ms : (Number(f.env_ms) || 0);
     const previewMs = Number.isFinite(stg.preview_ms) ? stg.preview_ms : (Number(f.preview_ms) || 0);
+    const macroMs = Number.isFinite(stg.macro_ms) ? stg.macro_ms : (Number(f.macro_ms) || 0);
     const hr09Ms = Number.isFinite(stg.hr09_ms) ? stg.hr09_ms : (Number(f.hr09_ms) || 0);
     const hr10Ms = Number.isFinite(stg.hr10_ms) ? stg.hr10_ms : (Number(f.hr10_ms) || 0);
     const totalMs = Number.isFinite(stg.total_ms)
       ? stg.total_ms
-      : (decodeMs + trackerMs + envMs + previewMs + hr09Ms + hr10Ms);
+      : (decodeMs + trackerMs + envMs + previewMs + macroMs + hr09Ms + hr10Ms);
 
     const locked = Number(f.locked) || 0;
     const sus = Number(f.fall_suspected) || 0;
+    const macroStatus = f.macro_body || (nodeMap.macro_body && nodeMap.macro_body.status === "active" ? { enabled: true } : null);
+    const macroOn = Boolean(macroStatus ? macroStatus.enabled !== false : true);
     const hr09On = Boolean(hr09Status && hr09Status.enabled);
     const hr10On = Boolean(hr10Status && hr10Status.enabled);
     const envTot = envStatus && envStatus.counts ? (envStatus.counts.total || 0) : 0;
     const plStage = plane && plane.stage ? plane.stage : "init";
     const skelCnt = hr10Status && Number.isFinite(hr10Status.active_skeletons) ? hr10Status.active_skeletons : 0;
+    const macroCnt = f.macro_body && Number.isFinite(f.macro_body.active_bodies) ? f.macro_body.active_bodies : locked;
 
     function mk(id, fallbackTitle, shortTitle, group, ms, status, sub) {
       const srv = nodeMap[id] || {};
@@ -594,6 +724,7 @@
       mk("cpp17_tracker", "C++17 多人追踪与规则链", "主规则链", "primary", trackerMs, sus > 0 ? "alert" : "active", `锁定 ${locked}/12 · 疑似 ${sus}`),
       mk("ground_env", "静默地平面 + 静态3D环境", "防鬼影房间", "primary", envMs, envStatus && envStatus.converged ? "active" : "warming", `${plStage} · ${envTot}体素`),
       mk("preview_2d", "2D 深度热图编码", "128×96 PNG", "aux", previewMs, "active", "2× 下采样 Turbo"),
+      mk("macro_body", "物理宏体态 (3锚点+主轴椭球)", "物理宏体态", "primary", macroOn ? macroMs : 0, macroOn ? "active" : "standby", macroOn ? `${macroCnt} 体态 · 零肢体臆测` : "已暂停"),
       mk("hr09_shadow", "HR-09 v2 体素 RF51 影子", "HR-09 影子", "shadow", hr09On ? hr09Ms : 0, hr09On ? "active" : "standby", hr09On ? "只读影子 · confirmed=false" : "已暂停"),
       mk("hr10_shadow", "HR-10 SKEL15 + 增量 STGCN", "HR-10 3D骨架", "shadow", hr10On ? hr10Ms : 0, hr10On ? "active" : "standby", hr10On ? `${skelCnt} 具骨架 · FOV保护` : "已暂停"),
       mk("rgb_reference", "RGB 视觉参考通道", "隔离 · 仅对照", "isolated", null, f.playback && f.playback.has_camera ? "active" : "standby", "绝不进入检测/骨架/告警算法"),
@@ -620,6 +751,7 @@
     FALL_STATE_INFO,
     FALL_REASON_ZH,
     SEMANTIC_LABEL_INFO,
+    MACRO_POSTURE_INFO,
     HR09_CAND_STATE_ZH,
     SKEL15_BONE_HEX,
     HR10_ACTION9_ZH,
@@ -628,6 +760,11 @@
     fallStateInfo,
     fallReasonZh,
     semanticInfo,
+    mapMacroPostureTo3Class,
+    semanticSourceLabelZh,
+    macroPostureInfo,
+    tiltColorHex,
+    summarizeMacroBody,
     hr09StateZh,
     action9Zh,
     skel15BoneHex,

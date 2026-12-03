@@ -20,6 +20,7 @@
     latest: null,
     plane: null,
     envStatus: null,
+    macroStatus: null,
     hr09Status: null,
     hr10Status: null,
     archData: null,
@@ -43,7 +44,8 @@
       wall: true,
       furn: true,
       human: true,
-      skeleton: true,
+      macroBody: true,
+      skeleton: false,
       bbox: true,
       trail: true,
       ring: true,
@@ -51,6 +53,7 @@
       labels: true,
       fov: true,
     },
+    bodyVizMode: "macro", // macro | skel15 | both | none
     voxelColorMode: "state",
     radarTab: "depth2d", // depth2d | topdown | arch | perf
     selectedArchNode: "cpp17_tracker",
@@ -74,6 +77,7 @@
     events: [],
     webglOk: false,
     renderedHumanVoxels: 0,
+    renderedMacroBodies: 0,
     renderedSkeletons: 0,
     preview2dReady: false,
     preview2dMeta: { w: 128, h: 96, min_m: 0.3, max_m: 7.5 },
@@ -392,6 +396,10 @@
         })
         .finally(() => {
           state.cameraInFlight = false;
+          const latestUrl = (state.playback && state.playback.camera_url) || null;
+          if (state.cameraPipVisible && latestUrl && latestUrl !== state.cameraLastUrl) {
+            updateCameraPip();
+          }
         });
     } else {
       state.cameraLastUrl = camUrl;
@@ -479,13 +487,15 @@
 
       const dMs = Number(f.materialize_ms) || 0;
       const tMs = Number(f.tracker_ms) || 0;
+      const mbMs = Number(f.macro_ms) || 0;
       const eMs = Number(f.env_ms) || 0;
       const pMs = Number(f.preview_ms) || 0;
       const hMs = Number(f.hr09_ms) || 0;
       const h10Ms = Number(f.hr10_ms) || 0;
-      const tot = Math.max(0.1, dMs + tMs + eMs + pMs + hMs + h10Ms);
+      const tot = Math.max(0.1, dMs + tMs + mbMs + eMs + pMs + hMs + h10Ms);
       $("mMat").textContent = `${dMs.toFixed(1)} ms`;
       $("mTrk").textContent = `${tMs.toFixed(1)} ms`;
+      if ($("mMacroMs")) $("mMacroMs").textContent = `${mbMs.toFixed(2)} ms`;
       $("mEnvMs").textContent = `${eMs.toFixed(1)} ms`;
       $("mPrevMs").textContent = `${pMs.toFixed(1)} ms`;
       $("mHr09Ms").textContent = `${hMs.toFixed(1)} ms`;
@@ -493,6 +503,7 @@
       $("mCellsSeed").textContent = `${f.valid_cells || 0} / ${f.fg_seeds || 0}`;
       $("segDecode").style.width = `${(dMs / tot) * 100}%`;
       $("segTracker").style.width = `${(tMs / tot) * 100}%`;
+      if ($("segMacro")) $("segMacro").style.width = `${(mbMs / tot) * 100}%`;
       $("segEnv").style.width = `${(eMs / tot) * 100}%`;
       $("segPreview").style.width = `${(pMs / tot) * 100}%`;
       $("segHr09").style.width = `${(hMs / tot) * 100}%`;
@@ -570,6 +581,7 @@
     const s1 = $("fsmStep1");
     const s2 = $("fsmStep2");
     const barsEl = $("postureBars");
+    const macroStrip = $("macroBodyStrip");
     const hr10Strip = $("hr10SkelStrip");
     const dualStrip = $("dualShadowStrip");
     if (!t) {
@@ -580,6 +592,7 @@
       $("inspBadge").textContent = "等待目标";
       $("inspBadge").className = "badge";
       barsEl.innerHTML = '<div class="empty" style="padding:8px 4px">走入雷达视野或切换场景后，实时展示姿态概率分布与跌倒状态机</div>';
+      if (macroStrip) macroStrip.style.display = "none";
       if (hr10Strip) hr10Strip.style.display = "none";
       if (dualStrip) dualStrip.style.display = "none";
       $("inspKinLine").textContent = "峰值下坠 -- · 峰值加速度 --";
@@ -601,7 +614,13 @@
     if (s2.className !== c2) s2.className = c2;
 
     const sem = Lib.resolveSemanticDisplay(t, state.semanticSourcePref);
-    const hasProbs = Boolean(sem.primaryProbs && Object.keys(sem.primaryProbs).length > 0 && sem.primaryLabel);
+    const mb = Lib.summarizeMacroBody(t);
+    const hasProbs = Boolean(
+      sem.primarySource !== "macro_body" &&
+      sem.primaryProbs &&
+      Object.keys(sem.primaryProbs).length > 0 &&
+      sem.primaryLabel
+    );
 
     if (hasProbs) {
       const probs = sem.primaryProbs;
@@ -609,7 +628,7 @@
       const pSit = Number(probs.sit_squat_bend) || 0;
       const pLow = Number(probs.low_on_floor) || 0;
       const fProb = Number.isFinite(sem.primaryFallProb) ? sem.primaryFallProb : 0;
-      const srcTag = sem.primarySource === "hr10" ? "HR-10 骨架" : "HR-09 RF51";
+      const srcTag = Lib.semanticSourceLabelZh(sem.primarySource);
       const rows = [
         { lbl: "站立 upright", val: pUp, col: "#2ee59d" },
         { lbl: "坐蹲弯腰 sit/bend", val: pSit, col: "#ffb84d" },
@@ -630,6 +649,26 @@
       }).join("");
       const fovNote = sem.fovGuarded ? " · FOV边缘保护" : "";
       $("inspTruthTag").textContent = `${srcTag}: ${Lib.hr09StateZh(sem.primaryFallState)}${fovNote} · confirmed=false · 非真值`;
+    } else if (sem.primarySource === "macro_body" && mb.active && sem.primaryLabel) {
+      // Pure-physics macro-body display (zero training, non-probabilistic physical metrics only)
+      const tiltFrac = Math.max(0, Math.min(1, (mb.tiltDeg || 0) / 90.0));
+      const hrFrac = Math.max(0, Math.min(1, mb.heightRatio != null ? mb.heightRatio : 0));
+      const flrFrac = Math.max(0, Math.min(1, mb.floorRatio || 0));
+      const eloFrac = Math.max(0, Math.min(1, mb.elongation || 0));
+      const semInfo = Lib.semanticInfo(sem.primaryLabel);
+      const rows = [
+        { lbl: "主轴倾角 θ", frac: tiltFrac, txt: `${mb.tiltDeg.toFixed(1)}°`, col: mb.postureCss },
+        { lbl: "相对身高 H/H₀", frac: hrFrac, txt: mb.heightRatio != null ? `${Math.round(mb.heightRatio * 100)}%` : "--", col: "#2ee59d" },
+        { lbl: "贴地占比 floor", frac: flrFrac, txt: `${Math.round(flrFrac * 100)}%`, col: "#ff5470" },
+        { lbl: "主轴伸长 elo", frac: eloFrac, txt: mb.elongation.toFixed(2), col: "#38d9f5" },
+      ];
+      barsEl.innerHTML = rows.map((r) => `
+        <div class="pb-row">
+          <span class="pb-lbl">${r.lbl}</span>
+          <div class="pb-track"><div class="pb-fill" style="width:${(r.frac * 100).toFixed(1)}%;background:${r.col}"></div></div>
+          <span class="pb-val mono">${r.txt}</span>
+        </div>`).join("");
+      $("inspTruthTag").textContent = `物理宏体态: ${semInfo.shortLabel} (${mb.postureShort}) · 零训练非概率 · confirmed=false · 语义真值 UNKNOWN`;
     } else {
       const hFrac = Math.max(0, Math.min(1, (t.height_m || 0) / 1.85));
       const dropFrac = Math.max(0, Math.min(1, (t.drop_m || 0) / 1.40));
@@ -647,7 +686,23 @@
           <div class="pb-track"><div class="pb-fill" style="width:${(r.frac * 100).toFixed(1)}%;background:${r.col}"></div></div>
           <span class="pb-val mono">${r.txt}</span>
         </div>`).join("");
-      $("inspTruthTag").textContent = "纯几何运动学特征 · confirmed=false · 语义真值 UNKNOWN";
+      const reasonNote = mb.active && !mb.observabilityOk ? ` · 物理待观测(${mb.observabilityReason})` : "";
+      $("inspTruthTag").textContent = `纯几何运动学特征${reasonNote} · confirmed=false · 语义真值 UNKNOWN`;
+    }
+
+    if (macroStrip) {
+      if (mb.active) {
+        const hRatioTxt = mb.heightRatio != null ? `${Math.round(mb.heightRatio * 100)}%` : "--";
+        const h0Txt = mb.heightM != null ? `${mb.heightM.toFixed(2)}m${mb.heightLocked ? "锁" : "估"}` : "--";
+        const velTxt = `${mb.tiltVelDps >= 0 ? "+" : ""}${Math.round(mb.tiltVelDps)}°/s`;
+        const obsTxt = mb.observabilityOk ? mb.postureShort : `待观测(${mb.observabilityReason})`;
+        macroStrip.innerHTML =
+          `<span><span class="mb-tag">物理主轴</span> · 倾角 <strong style="color:${mb.postureCss}">${mb.tiltDeg.toFixed(0)}°</strong> (${Lib.escapeHtml(velTxt)}) · <strong>${Lib.escapeHtml(obsTxt)}</strong></span>` +
+          `<span>身高比 <strong>${hRatioTxt}</strong>/${Lib.escapeHtml(h0Txt)} · 贴地 <strong>${Math.round(mb.floorRatio * 100)}%</strong> · 伸长 <strong>${mb.elongation.toFixed(2)}</strong></span>`;
+        macroStrip.style.display = "flex";
+      } else {
+        macroStrip.style.display = "none";
+      }
     }
 
     if (hr10Strip) {
@@ -671,16 +726,29 @@
     }
 
     if (dualStrip) {
-      if (sem.hr09 && sem.hr10) {
-        const l09 = Lib.semanticInfo(sem.hr09.label).shortLabel;
-        const c09 = sem.hr09.conf != null ? `${Math.round(sem.hr09.conf * 100)}%` : "";
+      const parts = [];
+      if (sem.hr10) {
         const l10 = Lib.semanticInfo(sem.hr10.label).shortLabel;
-        const c10 = sem.hr10.conf != null ? `${Math.round(sem.hr10.conf * 100)}%` : "";
-        const isDiff = sem.consensus === "conflict";
+        const c10 = sem.hr10.conf != null ? ` ${Math.round(sem.hr10.conf * 100)}%` : "";
+        parts.push(`HR-10 <strong>${Lib.escapeHtml(l10 + c10)}</strong>`);
+      }
+      if (sem.hr09) {
+        const l09 = Lib.semanticInfo(sem.hr09.label).shortLabel;
+        const c09 = sem.hr09.conf != null ? ` ${Math.round(sem.hr09.conf * 100)}%` : "";
+        parts.push(`HR-09 <strong>${Lib.escapeHtml(l09 + c09)}</strong>`);
+      }
+      if (sem.macro) {
+        const lmb = Lib.semanticInfo(sem.macro.label).shortLabel;
+        parts.push(`物理 <strong>${Lib.escapeHtml(lmb)}</strong>`);
+      }
+      if (parts.length >= 2) {
+        const isDiff = sem.postureConsensus === "conflict";
+        const prefix = (sem.hr09 && sem.hr10 && !sem.macro) ? "双影子对照" : "多源姿态对照";
+        const okBadge = (sem.hr09 && sem.hr10 && !sem.macro) ? "双影子一致" : "多源一致";
         dualStrip.className = "dual-shadow-strip mono" + (isDiff ? " conflict" : "");
         dualStrip.innerHTML =
-          `<span>双影子对照: HR-10 <strong>${Lib.escapeHtml(l10)} ${c10}</strong> vs HR-09 <strong>${Lib.escapeHtml(l09)} ${c09}</strong></span>` +
-          `<span class="ds-badge">${isDiff ? "姿态分歧" : "双影子一致"}</span>`;
+          `<span>${prefix}: ${parts.join(" · ")}</span>` +
+          `<span class="ds-badge">${isDiff ? "姿态分歧" : okBadge}</span>`;
         dualStrip.style.display = "flex";
       } else {
         dualStrip.style.display = "none";
@@ -725,20 +793,30 @@
       const tidSafe = Lib.escapeHtml(t.id);
       const semDisp = Lib.resolveSemanticDisplay(t, state.semanticSourcePref);
       const semInfo = semDisp.primaryLabel ? Lib.semanticInfo(semDisp.primaryLabel) : null;
-      const semPill = semInfo
-        ? `<span class="pill sem">${Lib.escapeHtml(semInfo.shortLabel)} ${semDisp.primaryConf != null ? Math.round(semDisp.primaryConf * 100) + "%" : ""}</span>`
-        : `<span class="pill UNKNOWN">${Lib.escapeHtml(Lib.inferKinematicActivity(t).label)}</span>`;
-      const diffPill = semDisp.consensus === "conflict"
-        ? ` <span class="pill diff" title="HR-10 与 HR-09 姿态预测分歧，点击卡片查看双影子对照">分歧</span>`
+      let semPill = "";
+      if (semInfo && semDisp.primarySource === "macro_body") {
+        semPill = `<span class="pill sem" data-sem-source="macro_body" data-sem-label="${Lib.escapeHtml(semDisp.primaryLabel)}">物理·${Lib.escapeHtml(semInfo.shortLabel)}</span>`;
+      } else if (semInfo) {
+        const pctTxt = semDisp.primaryConf != null ? " " + Math.round(semDisp.primaryConf * 100) + "%" : "";
+        semPill = `<span class="pill sem" data-sem-source="${Lib.escapeHtml(semDisp.primarySource)}" data-sem-label="${Lib.escapeHtml(semDisp.primaryLabel)}">${Lib.escapeHtml(semInfo.shortLabel + pctTxt)}</span>`;
+      } else {
+        semPill = `<span class="pill UNKNOWN" data-sem-source="geom" data-sem-label="">${Lib.escapeHtml(Lib.inferKinematicActivity(t).label)}</span>`;
+      }
+      const diffPill = semDisp.postureConsensus === "conflict"
+        ? ` <span class="pill diff" title="多源统一三类姿态预测存在分歧，点击卡片查看对照">分歧</span>`
+        : "";
+      const mbInfo = Lib.summarizeMacroBody(t);
+      const macroPill = mbInfo.active
+        ? `<span class="pill macro" title="物理宏体态：3锚点 + 躯干主轴倾角 (${mbInfo.postureShort} · 贴地 ${Math.round(mbInfo.floorRatio * 100)}%)">主轴 ${Math.round(mbInfo.tiltDeg)}°</span> `
         : "";
       const skInfo = Lib.summarizeSkeletonTrack(t);
-      const skelPill = skInfo.active
+      const skelPill = skInfo.active && state.bodyVizMode === "skel15"
         ? `<span class="pill skel" title="HR-10 SKEL15 3D 骨架记忆（real_MPJPE=UNKNOWN）">骨架${skInfo.heightM != null ? " " + skInfo.heightM.toFixed(2) + "m" : ""}</span> `
         : "";
       return `<div class="person-card ${stSafe}${sel}" data-tid="${tidSafe}">
         <div class="pc-top">
           <span class="pc-id"><i class="pc-dot" style="background:${hexStr}"></i>人体 #${tidSafe}</span>
-          <span>${skelPill}${semPill}${diffPill} <span class="pill ${stSafe}">${stZh}</span></span>
+          <span>${macroPill}${skelPill}${semPill}${diffPill} <span class="pill ${stSafe}">${stZh}</span></span>
         </div>
         <div class="pc-grid">
           <span>身高 <strong>${(t.height_m || 0).toFixed(2)} m</strong></span>
@@ -880,7 +958,9 @@
       locked: tracks.length,
       selectedTrackId: state.selectedTrackId,
       semanticSourcePref: state.semanticSourcePref,
+      bodyVizMode: state.bodyVizMode,
       renderedHumanVoxels: state.renderedHumanVoxels,
+      renderedMacroBodies: state.renderedMacroBodies,
       renderedSkeletons: state.renderedSkeletons,
       envMapVersion: state.envMap.version,
       envCounts: state.envMap.counts,
@@ -889,11 +969,12 @@
       cameraPreset: state.cameraPreset,
       voxelColorMode: state.voxelColorMode,
       radarTab: state.radarTab,
-      architectureTabReady: state.lastDagNodeCount >= 6,
+      architectureTabReady: state.lastDagNodeCount >= 7,
       dagNodeCount: state.lastDagNodeCount,
       presentationMode: state.presentationMode,
       preview2dReady: state.preview2dReady,
       cameraPipVisible: state.cameraPipVisible,
+      macroLayerVisible: Boolean(state.layers.macroBody),
       hr09Enabled: Boolean(state.hr09Status && state.hr09Status.enabled),
       hr10Enabled: Boolean(state.hr10Status && state.hr10Status.enabled),
       skeletonLayerVisible: Boolean(state.layers.skeleton),
@@ -904,19 +985,31 @@
         paused: state.playback.paused,
         cache_hit: Boolean(state.playback.cache_hit),
       } : null,
-      tracks: tracks.map((t) => ({
-        id: t.id,
-        fall_state: t.fall_state,
-        semantic_label: t.semantic_label || null,
-        semantic_consensus: t.semantic_consensus || null,
-        has_skeleton_3d: Array.isArray(t.skeleton_3d) && t.skeleton_3d.length === 28,
-        hr10_posture_label: t.hr10_posture_label || null,
-        hr10_height_m: t.hr10_height_m != null ? t.hr10_height_m : null,
-        hr10_height_locked: Boolean(t.hr10_height_locked),
-        hr10_fov_edge_truncated: Boolean(t.hr10_fov_edge_truncated),
-        height_m: t.height_m,
-        voxel_count: t.voxel_count || 0,
-      })),
+      tracks: tracks.map((t) => {
+        const sd = Lib.resolveSemanticDisplay(t, state.semanticSourcePref);
+        return {
+          id: t.id,
+          fall_state: t.fall_state,
+          semantic_label: t.semantic_label || null,
+          semantic_source: t.semantic_source || null,
+          resolved_source: sd.primarySource,
+          resolved_label: sd.primaryLabel,
+          semantic_consensus: t.semantic_consensus || null,
+          posture_consensus: sd.postureConsensus,
+          has_macro_body: Boolean(t.macro_body),
+          macro_tilt_deg: t.macro_tilt_deg != null ? t.macro_tilt_deg : null,
+          macro_posture_label: t.macro_posture_label || null,
+          macro_posture_3class: t.macro_posture_3class || null,
+          macro_height_ratio: t.macro_height_ratio != null ? t.macro_height_ratio : null,
+          has_skeleton_3d: Array.isArray(t.skeleton_3d) && t.skeleton_3d.length === 28,
+          hr10_posture_label: t.hr10_posture_label || null,
+          hr10_height_m: t.hr10_height_m != null ? t.hr10_height_m : null,
+          hr10_height_locked: Boolean(t.hr10_height_locked),
+          hr10_fov_edge_truncated: Boolean(t.hr10_fov_edge_truncated),
+          height_m: t.height_m,
+          voxel_count: t.voxel_count || 0,
+        };
+      }),
     };
   }
 
@@ -956,9 +1049,17 @@
         }
       }
     }
+    const prevLatest = state.latest;
+    const isSameSeqReannotate = Boolean(
+      prevLatest &&
+      prevLatest.seq != null &&
+      frame.seq === prevLatest.seq &&
+      prevLatest.history_epoch === frame.history_epoch
+    );
     state.latest = frame;
     if (frame.device) state.device = frame.device;
     if (frame.plane) state.plane = frame.plane;
+    if (frame.macro_body) state.macroStatus = frame.macro_body;
     if (frame.hr09_shadow) state.hr09Status = frame.hr09_shadow;
     if (frame.hr10_shadow) state.hr10Status = frame.hr10_shadow;
     if (frame.playback) {
@@ -973,7 +1074,7 @@
     }
     if (Array.isArray(frame.events_head)) state.events = frame.events_head;
 
-    if (frame.state === "active" && Array.isArray(frame.tracks)) {
+    if (!isSameSeqReannotate && frame.state === "active" && Array.isArray(frame.tracks)) {
       const nowMs = frame.host_wall_ms || Date.now();
       for (const t of frame.tracks) {
         const tid = String(t.id);
@@ -993,6 +1094,7 @@
           drop: t.drop_m,
           v: t.vel_mps,
           a: t.acc_mps2,
+          tilt: Number.isFinite(t.macro_tilt_deg) ? t.macro_tilt_deg : null,
           state: t.fall_state,
           sem: t.semantic_label || null,
         });
@@ -1120,6 +1222,32 @@
       showToast("已导出 3D 视口 PNG 截图");
     });
 
+    function setBodyVizMode(mode) {
+      const m = (mode === "skel15" || mode === "both" || mode === "none") ? mode : "macro";
+      state.bodyVizMode = m;
+      state.layers.macroBody = (m === "macro" || m === "both");
+      state.layers.skeleton = (m === "skel15" || m === "both");
+      if ($("layMacroBody")) $("layMacroBody").checked = state.layers.macroBody;
+      if ($("laySkeleton")) $("laySkeleton").checked = state.layers.skeleton;
+      document.querySelectorAll("#bodyVizGroup button").forEach((b) =>
+        setPressed(b, b.dataset.viz === m)
+      );
+      sceneCtrl.applyLayerAndMaterialSettings();
+      updatePersonCards();
+      publishDebugState();
+    }
+
+    document.querySelectorAll("#bodyVizGroup button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mode = btn.dataset.viz || "macro";
+        setBodyVizMode(mode);
+        const desc = mode === "macro"
+          ? "物理主轴 + 3锚点 + 3D朝向椭球（单雷达实测推荐）"
+          : (mode === "both" ? "物理主轴与 HR-10 15关节骨架同屏叠加对比" : "HR-10 SKEL15 15关节骨架参考视图");
+        showToast("体态视图: " + desc);
+      });
+    });
+
     document.querySelectorAll("#voxelColorGroup button").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.voxelColorMode = btn.dataset.color || "state";
@@ -1150,14 +1278,22 @@
 
     const layerMap = {
       layFloor: "floor", layWall: "wall", layFurn: "furn", layHuman: "human",
-      laySkeleton: "skeleton", layBbox: "bbox", layTrail: "trail", layRing: "ring",
-      layRangeRings: "rangeRings", layLabels: "labels", layFov: "fov",
+      layMacroBody: "macroBody", laySkeleton: "skeleton", layBbox: "bbox", layTrail: "trail",
+      layRing: "ring", layRangeRings: "rangeRings", layLabels: "labels", layFov: "fov",
     };
     Object.keys(layerMap).forEach((elId) => {
       const el = $(elId);
       if (!el) return;
       el.addEventListener("change", (ev) => {
         state.layers[layerMap[elId]] = Boolean(ev.target.checked);
+        if (elId === "layMacroBody" || elId === "laySkeleton") {
+          const mb = state.layers.macroBody;
+          const sk = state.layers.skeleton;
+          state.bodyVizMode = mb && sk ? "both" : (mb ? "macro" : (sk ? "skel15" : "none"));
+          document.querySelectorAll("#bodyVizGroup button").forEach((b) =>
+            setPressed(b, b.dataset.viz === state.bodyVizMode)
+          );
+        }
         sceneCtrl.applyLayerAndMaterialSettings();
         publishDebugState();
       });
@@ -1500,6 +1636,7 @@
       state.latest = snap.latest || null;
       state.plane = snap.plane || (snap.latest ? snap.latest.plane : null);
       state.envStatus = snap.env_map || (snap.latest ? snap.latest.env_map : null);
+      if (snap.macro_body) state.macroStatus = snap.macro_body;
       if (snap.hr09_shadow) state.hr09Status = snap.hr09_shadow;
       if (snap.hr10_shadow) state.hr10Status = snap.hr10_shadow;
       if (snap.live_camera_url) state.liveCameraUrl = snap.live_camera_url;
@@ -1542,16 +1679,28 @@
         $("pbCounter").textContent = `跳转 ${msg.frame_idx}/${msg.target_idx}`;
       }
     });
+    es.addEventListener("macro_body_status", (ev) => {
+      state.macroStatus = JSON.parse(ev.data);
+      updateInspectorCard();
+      updatePersonCards();
+      sceneCtrl.updateHumans();
+      chartsCtrl.renderArchitectureDag();
+      publishDebugState();
+    });
     es.addEventListener("hr09_status", (ev) => {
       state.hr09Status = JSON.parse(ev.data);
       updateHr09Button();
       updateInspectorCard();
+      updatePersonCards();
+      sceneCtrl.updateHumans();
       chartsCtrl.renderArchitectureDag();
+      publishDebugState();
     });
     es.addEventListener("hr10_status", (ev) => {
       state.hr10Status = JSON.parse(ev.data);
       updateHr10Button();
       updateInspectorCard();
+      updatePersonCards();
       sceneCtrl.updateHumans();
       chartsCtrl.renderArchitectureDag();
       publishDebugState();

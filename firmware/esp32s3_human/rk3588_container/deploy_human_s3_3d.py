@@ -94,6 +94,7 @@ def deploy_and_verify():
         (HERE / "world_leveling.py", REMOTE_STACK + "/human_s3/world_leveling.py"),
         (HERE / "static_env_mapper.py", REMOTE_STACK + "/human_s3/static_env_mapper.py"),
         (HERE / "preview_2d.py", REMOTE_STACK + "/human_s3/preview_2d.py"),
+        (HERE / "macro_body_pose.py", REMOTE_STACK + "/human_s3/macro_body_pose.py"),
         (HERE / "hr09_shadow_adapter.py", REMOTE_STACK + "/human_s3/hr09_shadow_adapter.py"),
         (HERE / "hr10_shadow_adapter.py", REMOTE_STACK + "/human_s3/hr10_shadow_adapter.py"),
         (HERE / "session_catalog.py", REMOTE_STACK + "/human_s3/session_catalog.py"),

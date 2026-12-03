@@ -181,22 +181,146 @@ function run() {
   assert.strictEqual(lib.findAlertFrameInTimeline(tl, 7, "prev"), 5);
   assert.strictEqual(lib.findAlertFrameInTimeline([0, 1, 1], 0, "next"), null);
 
-  // 13. Algorithm Architecture DAG view-model builder
+  // 13. Algorithm Architecture DAG view-model builder (8 live nodes incl. macro_body)
   const vm = lib.buildArchitectureViewModel(
-    { locked: 6, fall_suspected: 1, valid_cells: 15000, pipeline_stages: { decode_ms: 1.8, tracker_ms: 0.7, env_ms: 0.2, preview_ms: 1.0, hr09_ms: 2.1, hr10_ms: 8.5, total_ms: 14.3 } },
+    { locked: 6, fall_suspected: 1, valid_cells: 15000, macro_body: { enabled: true, active_bodies: 6 }, pipeline_stages: { decode_ms: 1.8, tracker_ms: 0.7, macro_ms: 0.4, env_ms: 0.2, preview_ms: 1.0, hr09_ms: 2.1, hr10_ms: 8.5, total_ms: 14.7 } },
     null,
     { enabled: true },
     { enabled: true, active_skeletons: 6 },
     { converged: true, counts: { total: 9400 } },
     { stage: "refined_plane" }
   );
-  assert.strictEqual(vm.nodes.length, 7);
+  assert.strictEqual(vm.nodes.length, 8);
+  assert.ok(vm.nodes.some((n) => n.id === "macro_body" && n.ms === 0.4));
   assert.strictEqual(vm.budgetMs, 100.0);
-  assert.ok(vm.budgetPct > 14 && vm.budgetPct < 15);
+  assert.ok(vm.budgetPct > 14 && vm.budgetPct < 15.5);
   assert.strictEqual(vm.contracts.confirmed_enabled, false);
   assert.strictEqual(vm.contracts.camera_enters_algorithm, false);
 
-  console.log("human_s3_lib.test.js: ALL 13 ASSERTION GROUPS PASSED");
+  // 14. Macro-Body physical pose summary & tilt color grading
+  assert.strictEqual(lib.tiltColorHex(12), 0x2ee59d);
+  assert.strictEqual(lib.tiltColorHex(40), 0xffb84d);
+  assert.strictEqual(lib.tiltColorHex(82), 0xff4d6d);
+  assert.strictEqual(lib.macroPostureInfo("lying_low").shortLabel, "水平贴地");
+  const mbEmpty = lib.summarizeMacroBody({ id: 1 });
+  assert.strictEqual(mbEmpty.active, false);
+  const mbFull = lib.summarizeMacroBody({
+    id: 3,
+    macro_body: {
+      head_xyz: [2.5, 0.0, 0.22],
+      torso_xyz: [2.1, 0.0, 0.18],
+      base_xyz: [1.7, 0.0, 0.14],
+      tilt_deg: 84.2,
+      tilt_vel_dps: 95.0,
+      posture_label: "lying_low",
+      locked_height_m: 1.68,
+      height_locked: true,
+      height_ratio: 0.17,
+      floor_contact_ratio: 0.88,
+      elongation: 0.74,
+      collapse_score: 0.91,
+      fov_truncated: false,
+    },
+  });
+  assert.strictEqual(mbFull.active, true);
+  assert.strictEqual(mbFull.postureLabel, "lying_low");
+  assert.strictEqual(mbFull.posture3Class, "low_on_floor");
+  assert.strictEqual(mbFull.heightLocked, true);
+  assert.ok(mbFull.tiltDeg > 80);
+
+  // 15. P2: macro_body unified 3-class mapping, auto fallback, explicit selection, per-track consensus & zero prob leakage
+  assert.strictEqual(lib.mapMacroPostureTo3Class("upright"), "upright");
+  assert.strictEqual(lib.mapMacroPostureTo3Class("bend_forward"), "sit_squat_bend");
+  assert.strictEqual(lib.mapMacroPostureTo3Class("sit_squat"), "sit_squat_bend");
+  assert.strictEqual(lib.mapMacroPostureTo3Class("lying_low"), "low_on_floor");
+  assert.strictEqual(lib.mapMacroPostureTo3Class("unknown"), null);
+  assert.strictEqual(lib.mapMacroPostureTo3Class(null), null);
+
+  // Track A: ML shadows active + macro_body active -> auto keeps ML priority, explicit macro_body switches cleanly
+  const trackAll = {
+    id: 1,
+    fall_state: "UPRIGHT",
+    hr09_posture_label: "upright",
+    hr09_posture_confidence: 0.91,
+    hr09_posture_probs: { upright: 0.91, sit_squat_bend: 0.08, low_on_floor: 0.01 },
+    hr10_posture_label: "upright",
+    hr10_posture_confidence: 0.88,
+    hr10_posture_probs: { upright: 0.88, sit_squat_bend: 0.10, low_on_floor: 0.02 },
+    macro_posture_label: "bend_forward",
+    macro_collapse_score: 0.42,
+    macro_body: {
+      head_xyz: [2.0, 0, 1.1],
+      torso_xyz: [2.0, 0, 0.7],
+      base_xyz: [2.0, 0, 0.2],
+      tilt_deg: 36.0,
+      posture_label: "bend_forward",
+      collapse_score: 0.42,
+      observability_ok: true,
+    },
+  };
+  const rAutoAll = lib.resolveSemanticDisplay(trackAll, "auto");
+  assert.strictEqual(rAutoAll.primarySource, "hr09");
+  assert.strictEqual(rAutoAll.primaryLabel, "upright");
+  assert.strictEqual(rAutoAll.consensus, "agree");
+  assert.strictEqual(rAutoAll.postureConsensus, "conflict"); // ML upright vs macro sit_squat_bend
+
+  const rMacroExp = lib.resolveSemanticDisplay(trackAll, "macro_body");
+  assert.strictEqual(rMacroExp.primarySource, "macro_body");
+  assert.strictEqual(rMacroExp.primaryLabel, "sit_squat_bend");
+  assert.strictEqual(rMacroExp.primaryConf, null);
+  assert.strictEqual(rMacroExp.primaryProbs, null);
+  assert.strictEqual(rMacroExp.primaryFallProb, null);
+  assert.strictEqual(rMacroExp.macro.rawLabel, "bend_forward");
+  assert.strictEqual(lib.resolveVoxelColorHex(trackAll, "semantic", 0.9, "macro_body"), 0xffb84d);
+
+  // Track B: Both ML shadows off -> auto falls back to macro_body
+  const trackMacroOnly = {
+    id: 2,
+    fall_state: "FALL_SUSPECTED",
+    macro_posture_label: "lying_low",
+    macro_collapse_score: 0.98,
+    macro_body: {
+      head_xyz: [2.5, 0, 0.2],
+      torso_xyz: [2.0, 0, 0.18],
+      base_xyz: [1.5, 0, 0.14],
+      tilt_deg: 84.0,
+      posture_label: "lying_low",
+      collapse_score: 0.98,
+      observability_ok: true,
+    },
+  };
+  const rFallback = lib.resolveSemanticDisplay(trackMacroOnly, "auto");
+  assert.strictEqual(rFallback.primarySource, "macro_body");
+  assert.strictEqual(rFallback.primaryLabel, "low_on_floor");
+  assert.strictEqual(rFallback.consensus, "macro_only");
+  assert.strictEqual(rFallback.postureConsensus, "single_source");
+  assert.strictEqual(rFallback.primaryProbs, null);
+  assert.strictEqual(rFallback.primaryFallProb, null);
+  assert.strictEqual(lib.resolveSemanticDisplay(trackMacroOnly, "hr10").primarySource, "geom");
+  assert.strictEqual(lib.resolveSemanticDisplay(trackMacroOnly, "geom").primarySource, "geom");
+
+  // Track C: MacroBody truncated (unknown) & ML shadows off -> both auto & macro_body fall back to geom
+  const trackUnk = {
+    id: 3,
+    fall_state: "UPRIGHT",
+    macro_posture_label: "unknown",
+    macro_body: {
+      head_xyz: [2.0, 0, 0.45],
+      torso_xyz: [2.0, 0, 0.25],
+      base_xyz: [2.0, 0, 0.08],
+      tilt_deg: 20.0,
+      posture_label: "unknown",
+      observability_ok: false,
+      observability_reason: "fov_progressive_loss",
+      collapse_score: 0.0,
+    },
+  };
+  assert.strictEqual(lib.resolveSemanticDisplay(trackUnk, "auto").primarySource, "geom");
+  assert.strictEqual(lib.resolveSemanticDisplay(trackUnk, "macro_body").primarySource, "geom");
+  assert.strictEqual(lib.summarizeMacroBody(trackUnk).observabilityOk, false);
+  assert.strictEqual(lib.summarizeMacroBody(trackUnk).posture3Class, null);
+
+  console.log("human_s3_lib.test.js: ALL 15 ASSERTION GROUPS PASSED");
 }
 
 run();

@@ -32,6 +32,7 @@ for _cand in (_HERE, _HERE.parent / "web"):
 from foxglove_client import FoxgloveError, stream_topics  # noqa: E402
 from hr09_shadow_adapter import HR09ShadowSidecar  # noqa: E402
 from hr10_shadow_adapter import HR10ShadowSidecar, find_default_hr10_models_dir  # noqa: E402
+from macro_body_pose import MacroBodyEstimator, MacroBodySidecar  # noqa: E402
 from human_s3_web import (  # noqa: E402
     CALIBRATION_BYTES,
     HumanLiveHub,
@@ -131,6 +132,7 @@ class HumanS3ServiceHub(HumanLiveHub):
         calibration_sha256=None,
         ground_refiner=None,
         env_mapper=None,
+        macro_body_sidecar=None,
         hr09_sidecar=None,
         hr10_sidecar=None,
         live_camera_url=None,
@@ -143,6 +145,7 @@ class HumanS3ServiceHub(HumanLiveHub):
         self._calibration_sha256 = calibration_sha256
         self._ground_refiner = ground_refiner
         self._env_mapper = env_mapper
+        self._macro_body_sidecar = macro_body_sidecar
         self._hr09_sidecar = hr09_sidecar
         self._hr10_sidecar = hr10_sidecar
         self._live_camera_url = live_camera_url or None
@@ -156,6 +159,7 @@ class HumanS3ServiceHub(HumanLiveHub):
         self._tracker_ms_ring = deque(maxlen=200)
         self._env_ms_ring = deque(maxlen=200)
         self._preview_ms_ring = deque(maxlen=200)
+        self._macro_ms_ring = deque(maxlen=200)
         self._hr09_ms_ring = deque(maxlen=200)
         self._hr10_ms_ring = deque(maxlen=200)
         self._metrics = {
@@ -170,6 +174,7 @@ class HumanS3ServiceHub(HumanLiveHub):
             "last_tracker_ms": None,
             "last_env_ms": None,
             "last_preview_ms": None,
+            "last_macro_ms": None,
             "last_hr09_ms": None,
             "last_hr10_ms": None,
             "last_total_ms": None,
@@ -197,9 +202,18 @@ class HumanS3ServiceHub(HumanLiveHub):
                 "kind": "info",
                 "text": "语义显示偏好切换为 {} (只读视图，不改写 C++17 规则链)".format(src.upper()),
             })
+            updated = None
+            if isinstance(self._latest, dict) and self._latest.get("tracks"):
+                updated = dict(self._latest)
+                updated_tracks = [dict(tr) for tr in self._latest["tracks"]]
+                annotate_dual_shadow_consensus(updated_tracks, semantic_source_pref=src)
+                updated["tracks"] = updated_tracks
+                updated["events_head"] = list(self._events)[:30]
+                self._latest = updated
             self._broadcast_locked("semantic_source", {"source": src})
-        if self._controller is not None:
-            self._controller.invalidate_cache()
+            if updated is not None:
+                self._broadcast_locked(None, updated)
+        # Pure display preference: keep BoundedReplayCache warm; _publish_cached_frame re-annotates on cache hit.
         return {"ok": True, "source": src}
 
     def attach_controller(self, controller):
@@ -240,6 +254,83 @@ class HumanS3ServiceHub(HumanLiveHub):
         with self._lock:
             self._broadcast_locked("sources", payload)
 
+    def _strip_disabled_sidecar_from_latest_locked(self, sidecar_key, summary):
+        if not isinstance(self._latest, dict):
+            return
+        updated = dict(self._latest)
+        if sidecar_key == "macro_body":
+            updated["macro_body"] = summary
+            drop_keys = (
+                "macro_body",
+                "macro_tilt_deg",
+                "macro_tilt_vel_dps",
+                "macro_posture_label",
+                "macro_posture_3class",
+                "macro_height_ratio",
+                "macro_floor_ratio",
+                "macro_collapse_score",
+            )
+        elif sidecar_key == "hr09":
+            updated["hr09_shadow"] = summary
+            drop_keys = (
+                "hr09_posture_label",
+                "hr09_posture_confidence",
+                "hr09_posture_probs",
+                "hr09_fall_event_prob",
+                "hr09_fall_candidate_state",
+            )
+        elif sidecar_key == "hr10":
+            updated["hr10_shadow"] = summary
+            drop_keys = (
+                "skeleton_3d",
+                "skeleton_joints_3d",
+                "skeleton_joint_vis",
+                "hr10_height_m",
+                "hr10_height_locked",
+                "hr10_vis_mean",
+                "hr10_posture_label",
+                "hr10_posture_confidence",
+                "hr10_posture_probs",
+                "hr10_action9_label",
+                "hr10_fall_event_prob",
+                "hr10_fall_candidate_state",
+                "hr10_fov_edge_truncated",
+            )
+        else:
+            drop_keys = ()
+
+        tracks = self._latest.get("tracks")
+        if tracks:
+            new_tracks = []
+            for tr in tracks:
+                nt = dict(tr)
+                for k in drop_keys:
+                    nt.pop(k, None)
+                new_tracks.append(nt)
+            annotate_dual_shadow_consensus(new_tracks, semantic_source_pref=self._semantic_source_pref)
+            updated["tracks"] = new_tracks
+        updated["events_head"] = list(self._events)[:30]
+        self._latest = updated
+        self._broadcast_locked(None, updated)
+
+    def set_macro_body_enabled(self, enabled):
+        if self._macro_body_sidecar is None:
+            return {"ok": True, "available": False, "enabled": False}
+        state = self._macro_body_sidecar.set_enabled(bool(enabled))
+        if self._controller is not None:
+            self._controller.invalidate_cache()
+        summary = self._macro_body_sidecar.status_summary()
+        with self._lock:
+            self._events.appendleft({
+                "wall_ms": round(time.time() * 1000.0, 1),
+                "kind": "info",
+                "text": "物理宏体态引擎 (3锚点+主轴椭球) 已{}".format("启用" if state else "暂停"),
+            })
+            self._broadcast_locked("macro_body_status", summary)
+            if not state:
+                self._strip_disabled_sidecar_from_latest_locked("macro_body", summary)
+        return dict(summary, ok=True)
+
     def set_hr09_enabled(self, enabled):
         if self._hr09_sidecar is None:
             return {"ok": True, "available": False, "enabled": False}
@@ -254,6 +345,8 @@ class HumanS3ServiceHub(HumanLiveHub):
                 "text": "HR-09 v2 影子语义推理已{}".format("启用 (confirmed=false)" if state else "暂停 (仅纯几何)"),
             })
             self._broadcast_locked("hr09_status", summary)
+            if not state:
+                self._strip_disabled_sidecar_from_latest_locked("hr09", summary)
         return dict(summary, ok=True)
 
     def set_hr10_enabled(self, enabled):
@@ -272,6 +365,8 @@ class HumanS3ServiceHub(HumanLiveHub):
                 ),
             })
             self._broadcast_locked("hr10_status", summary)
+            if not state:
+                self._strip_disabled_sidecar_from_latest_locked("hr10", summary)
         return dict(summary, ok=True)
 
     def request_background_reset(self):
@@ -377,6 +472,7 @@ class HumanS3ServiceHub(HumanLiveHub):
         snap["input_mode"] = self._input_mode
         snap["env_map"] = self._env_mapper.status_summary() if self._env_mapper is not None else None
         snap["plane"] = self._ground_refiner.summary_dict() if self._ground_refiner is not None else None
+        snap["macro_body"] = self._macro_body_sidecar.status_summary() if self._macro_body_sidecar is not None else None
         snap["hr09_shadow"] = self._hr09_sidecar.status_summary() if self._hr09_sidecar is not None else None
         snap["hr10_shadow"] = self._hr10_sidecar.status_summary() if self._hr10_sidecar is not None else None
         snap["live_camera_url"] = self._live_camera_url
@@ -395,6 +491,7 @@ class HumanS3ServiceHub(HumanLiveHub):
         tracker_ms=None,
         env_ms=None,
         preview_ms=None,
+        macro_ms=None,
         hr09_ms=None,
         hr10_ms=None,
     ):
@@ -415,6 +512,8 @@ class HumanS3ServiceHub(HumanLiveHub):
                 self._env_ms_ring.append(float(env_ms))
             if preview_ms is not None:
                 self._preview_ms_ring.append(float(preview_ms))
+            if macro_ms is not None:
+                self._macro_ms_ring.append(float(macro_ms))
             if hr09_ms is not None:
                 self._hr09_ms_ring.append(float(hr09_ms))
             if hr10_ms is not None:
@@ -464,6 +563,7 @@ class HumanS3ServiceHub(HumanLiveHub):
                 "device": dict(self._device_info),
                 "plane": self._ground_refiner.summary_dict() if self._ground_refiner is not None else None,
                 "env_map": self._env_mapper.status_summary() if self._env_mapper is not None else None,
+                "macro_body": self._macro_body_sidecar.status_summary() if self._macro_body_sidecar is not None else None,
                 "hr09_shadow": self._hr09_sidecar.status_summary() if self._hr09_sidecar is not None else None,
                 "hr10_shadow": self._hr10_sidecar.status_summary() if self._hr10_sidecar is not None else None,
                 "metrics": metrics,
@@ -489,6 +589,7 @@ class HumanS3ServiceHub(HumanLiveHub):
                 "tracker_p95_ms": _pct(self._tracker_ms_ring, 95.0),
                 "env_p50_ms": _pct(self._env_ms_ring, 50.0),
                 "preview_p50_ms": _pct(self._preview_ms_ring, 50.0),
+                "macro_p50_ms": _pct(self._macro_ms_ring, 50.0),
                 "hr09_p50_ms": _pct(self._hr09_ms_ring, 50.0),
                 "hr10_p50_ms": _pct(self._hr10_ms_ring, 50.0),
             }
@@ -514,6 +615,7 @@ class HumanS3ServiceHub(HumanLiveHub):
                 "real_human_mpjpe_mm": "UNKNOWN",
                 "rk3588_board_latency_ms": "UNKNOWN",
                 "camera_enters_algorithm": False,
+                "macro_mutates_rule_chain": False,
                 "hr09_mutates_rule_chain": False,
                 "hr10_mutates_rule_chain": False,
                 "data_dir_read_only": True,
@@ -572,6 +674,7 @@ def make_service_handler(hub, controller=None, camera_cache=None):
                             "has_camera": False,
                         }],
                         "playback": None,
+                        "macro_body": hub._macro_body_sidecar.status_summary() if hub._macro_body_sidecar else None,
                         "hr09_shadow": hub._hr09_sidecar.status_summary() if hub._hr09_sidecar else None,
                         "hr10_shadow": hub._hr10_sidecar.status_summary() if hub._hr10_sidecar else None,
                         "live_camera_url": hub._live_camera_url,
@@ -670,6 +773,16 @@ def make_service_handler(hub, controller=None, camera_cache=None):
                 code = HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST
                 body = (json.dumps(res, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
                 self._send_bytes(code, "application/json; charset=utf-8", body)
+                return
+            if path == "/api/macro_body/toggle":
+                req = _read_json_body(self)
+                enabled_req = req.get("enabled")
+                if enabled_req is None:
+                    cur = hub._macro_body_sidecar.enabled if hub._macro_body_sidecar else False
+                    enabled_req = not cur
+                res = hub.set_macro_body_enabled(bool(enabled_req))
+                body = (json.dumps(res, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+                self._send_bytes(HTTPStatus.OK, "application/json; charset=utf-8", body)
                 return
             if path == "/api/hr09/toggle":
                 req = _read_json_body(self)
@@ -818,6 +931,7 @@ def build_parser():
     parser.add_argument("--env-voxel-m", type=float, default=float(os.environ.get("HUMAN_S3_ENV_VOXEL_M", "0.06")))
     parser.add_argument("--human-voxel-m", type=float, default=float(os.environ.get("HUMAN_S3_HUMAN_VOXEL_M", "0.05")))
     parser.add_argument("--disable-preview-2d", action="store_true", default=not _env_flag("HUMAN_S3_ENABLE_PREVIEW_2D", True))
+    parser.add_argument("--disable-macro-body", action="store_true", default=not _env_flag("HUMAN_S3_ENABLE_MACRO_BODY", True))
     parser.add_argument(
         "--sessions-dir",
         type=Path,
@@ -901,6 +1015,7 @@ def main(argv=None):
             human_voxel_size_m=args.human_voxel_m,
         )
         preview_encoder = None if args.disable_preview_2d else RangePreview2DEncoder(downsample=2)
+        macro_body_sidecar = MacroBodySidecar(enabled=not args.disable_macro_body)
         hr09_sidecar = HR09ShadowSidecar(
             args.hr09_models_dir,
             enabled=(args.hr09_models_dir is not None and not args.disable_hr09_shadow),
@@ -972,6 +1087,7 @@ def main(argv=None):
             calibration_sha256=grid.sha256 if grid is not None else None,
             ground_refiner=ground_refiner,
             env_mapper=env_mapper,
+            macro_body_sidecar=macro_body_sidecar,
             hr09_sidecar=hr09_sidecar,
             hr10_sidecar=hr10_sidecar,
             live_camera_url=(args.live_camera_url or None),
@@ -1007,6 +1123,7 @@ def main(argv=None):
             ground_refiner=ground_refiner,
             env_mapper=env_mapper,
             preview_encoder=preview_encoder,
+            macro_body_sidecar=macro_body_sidecar,
             hr09_sidecar=hr09_sidecar,
             hr10_sidecar=hr10_sidecar,
             hub=hub,

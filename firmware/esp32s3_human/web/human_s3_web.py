@@ -263,6 +263,8 @@ class HumanLiveHub:
                         kin_entry["sem"] = tr.get("semantic_label")
                     if tr.get("fall_event_prob") is not None:
                         kin_entry["fprob"] = tr.get("fall_event_prob")
+                    if tr.get("macro_tilt_deg") is not None:
+                        kin_entry["tilt"] = tr.get("macro_tilt_deg")
                     kin.append(kin_entry)
                     prev_st = self._prev_states.get(tid)
                     cur_st = tr.get("fall_state", "UNKNOWN")
@@ -355,6 +357,8 @@ class HumanLiveHub:
                         kin_entry["sem"] = tr.get("semantic_label")
                     if tr.get("fall_event_prob") is not None:
                         kin_entry["fprob"] = tr.get("fall_event_prob")
+                    if tr.get("macro_tilt_deg") is not None:
+                        kin_entry["tilt"] = tr.get("macro_tilt_deg")
                     kin.append(kin_entry)
                     prev_st = self._prev_states.get(tid)
                     cur_st = tr.get("fall_state", "UNKNOWN")

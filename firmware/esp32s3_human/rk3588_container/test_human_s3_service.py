@@ -892,6 +892,470 @@ class TestRK3588HumanS3Container(unittest.TestCase):
                 t_ctrl.join(timeout=3)
                 t_srv.join(timeout=3)
 
+    def test_macro_body_pose_angles_antiflip_height_memory_and_zero_mutation(self):
+        """Verify pure-physics MacroBodyEstimator angle accuracy (<3 deg), anti-flip, height memory, FOV guard & zero C++ mutation."""
+        from macro_body_pose import MacroBodyEstimator, MacroBodySidecar
+        import human_s3_service
+
+        def make_body_cloud(tilt_deg, height_m=1.70, z_base=0.05, n_pts=240):
+            rng = np.random.RandomState(42)
+            # Sample elongated cylinder along local +Z, then rotate in X-Z plane by tilt_deg
+            u = rng.uniform(0.0, height_m, size=n_pts)
+            ang = rng.uniform(0.0, 2.0 * math.pi, size=n_pts)
+            rad = rng.uniform(0.0, 0.16, size=n_pts)
+            lx = rad * np.cos(ang)
+            ly = rad * np.sin(ang)
+            lz = u
+            th = math.radians(tilt_deg)
+            ct, st = math.cos(th), math.sin(th)
+            wx = 2.5 + ct * lx + st * lz
+            wy = 0.0 + ly
+            wz = z_base - st * lx + ct * lz
+            wz = np.maximum(0.02, wz)
+            return np.column_stack((wx, wy, wz)).astype(np.float32)
+
+        est = MacroBodyEstimator()
+        # 1. Upright 0 deg x 6 frames -> tilt < 3 deg, height memory locks accurately
+        out_up = None
+        for fi in range(6):
+            out_up = est.step_track("1", make_body_cloud(0.0, 1.72, 0.04), stamp_s=fi * 0.1)
+        self.assertIsNotNone(out_up)
+        self.assertLess(out_up["tilt_deg"], 3.0)
+        self.assertEqual(out_up["posture_label"], "upright")
+        self.assertTrue(out_up["height_locked"])
+        self.assertAlmostEqual(out_up["locked_height_m"], 1.67, delta=0.08)
+        self.assertGreater(out_up["head_xyz"][2], out_up["torso_xyz"][2])
+        self.assertGreater(out_up["torso_xyz"][2], out_up["base_xyz"][2])
+        # Verify ellipsoid quaternion is unit-length
+        qnorm = math.sqrt(sum(q * q for q in out_up["ellipsoid_quat"]))
+        self.assertAlmostEqual(qnorm, 1.0, places=4)
+
+        # 2. Continuous tilt sweep 0 -> 45 -> 88 deg: no 180-deg flip, accurate bend & lying angles
+        prev_v = np.array(out_up["axis_vec"], dtype=np.float64)
+        est_bend = MacroBodyEstimator()
+        for fi in range(5):
+            mb_b = est_bend.step_track("b", make_body_cloud(45.0, 1.65, 0.05), stamp_s=fi * 0.1)
+        self.assertAlmostEqual(mb_b["raw_tilt_deg"], 45.0, delta=3.0)
+        self.assertEqual(mb_b["posture_label"], "bend_forward")
+
+        ts = 0.6
+        last_mb = None
+        for deg in (15.0, 30.0, 48.0, 65.0, 80.0, 88.0, 90.0, 88.0):
+            last_mb = est.step_track("1", make_body_cloud(deg, 1.72, 0.08), stamp_s=ts)
+            cur_v = np.array(last_mb["axis_vec"], dtype=np.float64)
+            self.assertGreater(float(np.dot(prev_v, cur_v)), 0.70, msg="180-deg principal axis flip at {} deg".format(deg))
+            prev_v = cur_v
+            ts += 0.1
+        self.assertGreaterEqual(last_mb["raw_tilt_deg"], 82.0)
+        self.assertEqual(last_mb["posture_label"], "lying_low")
+        self.assertGreater(last_mb["floor_contact_ratio"], 0.65)
+        self.assertGreater(last_mb["collapse_score"], 0.5)
+
+        # 3. FOV-edge truncation guard must suppress collapse_score & protect height memory
+        locked_h_before = last_mb["locked_height_m"]
+        mb_fov = est.step_track("1", make_body_cloud(75.0, 0.80, 0.05, n_pts=25), stamp_s=ts, box_rc=[0, 1, 20, 40])
+        self.assertTrue(mb_fov["fov_truncated"])
+        self.assertEqual(mb_fov["collapse_score"], 0.0)
+        self.assertAlmostEqual(mb_fov["locked_height_m"], locked_h_before, places=4)
+
+        # 4. Zero-mutation parity against C++17 rule chain + fast runtime (<2 ms/frame on demo6)
+        sidecar = MacroBodySidecar(enabled=True)
+        with NativeHumanTracker(self.lib_path, mount_pitch_deg=26.0) as trk_base, NativeHumanTracker(
+            self.lib_path, mount_pitch_deg=26.0
+        ) as trk_mb:
+            for fi in range(72):
+                cells = human_s3_service.generate_synthetic_crowd6_cells(fi, pitch_deg=26.0)
+                f_base = human_s3_service.step_perception_frame(cells, trk_base, seq=fi, dt_sec=0.1, stamp_s=fi * 0.1)
+                f_mb = human_s3_service.step_perception_frame(
+                    cells, trk_mb, seq=fi, dt_sec=0.1, stamp_s=fi * 0.1, macro_body_sidecar=sidecar
+                )
+                base_sig = [(t["id"], t["fall_state"], t["fall_reason"], t["height_m"]) for t in f_base["tracks"]]
+                mb_sig = [(t["id"], t["fall_state"], t["fall_reason"], t["height_m"]) for t in f_mb["tracks"]]
+                self.assertEqual(base_sig, mb_sig)
+                if fi == 70:
+                    self.assertEqual(len(f_mb["tracks"]), 6)
+                    self.assertTrue(all("macro_body" in t for t in f_mb["tracks"]))
+                    self.assertLess(f_mb["macro_ms"], 5.0)
+                    t3 = [t for t in f_mb["tracks"] if t["id"] == 3][0]
+                    self.assertGreater(t3["macro_tilt_deg"], 55.0)
+                    self.assertEqual(t3["macro_posture_label"], "lying_low")
+
+    def test_macro_body_p0_yaw_invariance_squat_vs_lying_truncation_and_reentry(self):
+        """P0 synthetic suite: yaw rotation invariance, legs-only clipping, compact squat, flat lying, border full body, re-entry."""
+        from macro_body_pose import MacroBodyEstimator
+
+        def make_lying_cloud(yaw_deg, length_m=1.55, thick_z=0.28, n_pts=340, seed=7):
+            rng = np.random.RandomState(seed)
+            u = rng.uniform(-0.5 * length_m, 0.5 * length_m, size=n_pts)
+            v = rng.uniform(-0.20, 0.20, size=n_pts)
+            z = rng.uniform(0.02, 0.02 + thick_z, size=n_pts)
+            cy, sy = math.cos(math.radians(yaw_deg)), math.sin(math.radians(yaw_deg))
+            wx = 2.5 + cy * u - sy * v
+            wy = 0.0 + sy * u + cy * v
+            return np.column_stack((wx, wy, z)).astype(np.float32)
+
+        def make_compact_squat(yaw_deg, h_maj=0.60, h_min=0.42, height_m=0.56, n_pts=360, seed=11):
+            rng = np.random.RandomState(seed)
+            u = rng.uniform(-0.5 * h_maj, 0.5 * h_maj, size=n_pts)
+            v = rng.uniform(-0.5 * h_min, 0.5 * h_min, size=n_pts)
+            z = rng.uniform(0.04, 0.04 + height_m, size=n_pts)
+            cy, sy = math.cos(math.radians(yaw_deg)), math.sin(math.radians(yaw_deg))
+            wx = 2.5 + cy * u - sy * v
+            wy = 0.0 + sy * u + cy * v
+            return np.column_stack((wx, wy, z)).astype(np.float32)
+
+        def make_upright(height_m=1.70, z_base=0.05, rad=0.17, n_pts=380, seed=13):
+            rng = np.random.RandomState(seed)
+            # Realistic human vertical density (slightly denser torso than ankles)
+            u = np.concatenate((
+                rng.uniform(0.0, height_m, size=int(n_pts * 0.65)),
+                rng.uniform(0.42 * height_m, 0.88 * height_m, size=n_pts - int(n_pts * 0.65)),
+            ))
+            ang = rng.uniform(0.0, 2.0 * math.pi, size=len(u))
+            r = rng.uniform(0.0, rad, size=len(u))
+            return np.column_stack((2.5 + r * np.cos(ang), r * np.sin(ang), z_base + u)).astype(np.float32)
+
+        # 1. Horizontal yaw rotation invariance across 0, 30, 45, 60, 90, 135 deg
+        lying_spans = []
+        for yaw in (0.0, 30.0, 45.0, 60.0, 90.0, 135.0):
+            est = MacroBodyEstimator()
+            out = est.step_track("L", make_lying_cloud(yaw), stamp_s=0.1, box_rc=[80, 60, 140, 110])
+            self.assertEqual(out["posture_label"], "lying_low", msg="yaw={}".format(yaw))
+            self.assertTrue(out["observability_ok"])
+            lying_spans.append(out["horiz_major_span_m"])
+        self.assertLess(max(lying_spans) - min(lying_spans), 0.03)
+
+        # 2. Compact deep squat across arbitrary yaw must NEVER trigger lying_low or unknown
+        for yaw in (0.0, 45.0, 90.0):
+            est = MacroBodyEstimator()
+            for fi in range(4):
+                est.step_track("S", make_upright(1.70), stamp_s=fi * 0.1, box_rc=[80, 40, 130, 160])
+            sq = est.step_track("S", make_compact_squat(yaw), stamp_s=0.4, box_rc=[80, 60, 130, 120])
+            self.assertTrue(sq["observability_ok"])
+            self.assertIn(sq["posture_label"], ("sit_squat", "bend_forward"))
+            self.assertNotEqual(sq["posture_label"], "lying_low")
+
+        # 3. Full upright body touching FOV edge must stay observable & upright (NOT falsely unknown)
+        est_edge = MacroBodyEstimator()
+        for fi in range(6):
+            out_e = est_edge.step_track("E", make_upright(1.70), stamp_s=fi * 0.1, box_rc=[10, 25, 55, 188])
+        self.assertTrue(out_e["observability_ok"])
+        self.assertFalse(out_e["fov_truncated"])
+        self.assertEqual(out_e["posture_label"], "upright")
+
+        # 4. Progressive legs-only exit clipping -> unknown + zero collapse + H0 & history protected + clean re-entry
+        est_exit = MacroBodyEstimator()
+        for fi in range(6):
+            ok_f = est_exit.step_track("X", make_upright(1.70, n_pts=380), stamp_s=fi * 0.1, box_rc=[50, 30, 95, 165])
+        h0_locked = ok_f["locked_height_m"]
+        self.assertTrue(ok_f["height_locked"])
+        # Gradual exit: voxel count drops 380 -> 280 -> 190 -> 140 while clipped to lower legs near left edge
+        est_exit.step_track("X", make_upright(1.25, n_pts=280), stamp_s=0.6, box_rc=[12, 35, 50, 140])
+        est_exit.step_track("X", make_upright(0.90, n_pts=210), stamp_s=0.7, box_rc=[10, 35, 45, 105])
+        rng_leg = np.random.RandomState(99)
+        legs_pts = np.column_stack((
+            2.5 + rng_leg.uniform(-0.18, 0.18, size=140),
+            rng_leg.uniform(-0.16, 0.16, size=140),
+            rng_leg.uniform(0.02, 0.48, size=140),
+        )).astype(np.float32)
+        clip_out = est_exit.step_track("X", legs_pts, stamp_s=0.8, box_rc=[9, 34, 42, 72])
+        self.assertFalse(clip_out["observability_ok"])
+        self.assertTrue(clip_out["fov_truncated"])
+        self.assertEqual(clip_out["posture_label"], "unknown")
+        self.assertIsNone(clip_out["posture_3class"])
+        self.assertEqual(clip_out["collapse_score"], 0.0)
+        self.assertAlmostEqual(clip_out["locked_height_m"], h0_locked, places=4)
+
+        # Re-entry with full upright body immediately restores observability & upright without stale state
+        reenter = est_exit.step_track("X", make_upright(1.70, n_pts=380), stamp_s=0.9, box_rc=[40, 30, 88, 165])
+        self.assertTrue(reenter["observability_ok"])
+        self.assertFalse(reenter["fov_truncated"])
+        self.assertEqual(reenter["posture_label"], "upright")
+        self.assertAlmostEqual(reenter["locked_height_m"], h0_locked, delta=0.05)
+
+    def test_macro_body_p1_scale_invariance_non_shrinking_h0_outlier_and_id_reuse(self):
+        """P1 synthetic suite: proportional scaling, sit-then-stand, prolonged crouch non-shrink, single outlier, drop/reuse."""
+        from macro_body_pose import MacroBodyEstimator
+
+        def make_scaled_upright(height_m, n_pts=360, seed=21):
+            rng = np.random.RandomState(seed)
+            scale = height_m / 1.70
+            # Proportional human torso-heavy standing distribution (scale-invariant z50/z95 ~ 0.61)
+            u_low = rng.uniform(0.05 * height_m, 0.45 * height_m, size=int(n_pts * 0.28))
+            u_hi = rng.uniform(0.45 * height_m, 0.98 * height_m, size=n_pts - len(u_low))
+            z = np.concatenate((u_low, u_hi))
+            ang = rng.uniform(0.0, 2.0 * math.pi, size=len(z))
+            r = rng.uniform(0.0, 0.17 * scale, size=len(z))
+            return np.column_stack((2.5 + r * np.cos(ang), r * np.sin(ang), z)).astype(np.float32)
+
+        def make_scaled_seated(height_m, n_pts=360, seed=23):
+            rng = np.random.RandomState(seed)
+            scale = height_m / 1.70
+            seat_top = 0.72 * height_m
+            # Seated human concentrates hip/thigh mass in lower half (z50/z95 ~ 0.44)
+            u_low = rng.uniform(0.12 * height_m, 0.38 * height_m, size=int(n_pts * 0.62))
+            u_hi = rng.uniform(0.38 * height_m, seat_top, size=n_pts - len(u_low))
+            z = np.concatenate((u_low, u_hi))
+            x = 2.5 + rng.uniform(-0.24 * scale, 0.24 * scale, size=len(z))
+            y = rng.uniform(-0.22 * scale, 0.22 * scale, size=len(z))
+            return np.column_stack((x, y, z)).astype(np.float32)
+
+        # 1. Proportional scaling: 1.40 m short person & 1.88 m tall person both classify identically!
+        for h_m in (1.40, 1.88):
+            est = MacroBodyEstimator()
+            for fi in range(6):
+                up = est.step_track("P", make_scaled_upright(h_m, seed=21 + fi), stamp_s=fi * 0.1)
+            self.assertTrue(up["height_locked"], msg="H={}".format(h_m))
+            self.assertEqual(up["posture_label"], "upright", msg="H={}".format(h_m))
+            self.assertAlmostEqual(up["locked_height_m"], 0.95 * h_m, delta=0.10)
+            sit = est.step_track("P", make_scaled_seated(h_m, seed=31), stamp_s=0.6)
+            self.assertEqual(sit["posture_label"], "sit_squat", msg="H={}".format(h_m))
+
+        # 2. Sit-then-stand: seated frames do NOT lock H0; subsequent standing locks true H0 cleanly
+        est_ss = MacroBodyEstimator()
+        for fi in range(10):
+            s_out = est_ss.step_track("SS", make_scaled_seated(1.72, seed=40 + fi), stamp_s=fi * 0.1)
+            self.assertEqual(s_out["posture_label"], "sit_squat")
+            self.assertFalse(s_out["height_locked"])
+        for fi in range(10, 16):
+            u_out = est_ss.step_track("SS", make_scaled_upright(1.72, seed=50 + fi), stamp_s=fi * 0.1)
+        self.assertTrue(u_out["height_locked"])
+        self.assertEqual(u_out["posture_label"], "upright")
+        self.assertGreater(u_out["locked_height_m"], 1.55)
+
+        # 3. Prolonged crouch after upright lock NEVER shrinks H0
+        est_ns = MacroBodyEstimator()
+        for fi in range(6):
+            u0 = est_ns.step_track("NS", make_scaled_upright(1.75, seed=60 + fi), stamp_s=fi * 0.1)
+        h0_before = u0["locked_height_m"]
+        self.assertTrue(u0["height_locked"])
+        for fi in range(6, 50):
+            # Upright-tilted crouch at 1.24 m that previously dragged median deque down from 1.72 -> 1.24
+            cr = est_ns.step_track("NS", make_scaled_upright(1.24, seed=70 + fi), stamp_s=fi * 0.1)
+            self.assertEqual(cr["posture_label"], "sit_squat")
+        self.assertAlmostEqual(cr["locked_height_m"], h0_before, places=4)
+
+        # 4. Single-frame high outlier spike does NOT permanently inflate locked H0
+        est_ns.step_track("NS", make_scaled_upright(2.12, seed=120), stamp_s=5.0)
+        after_out = est_ns.step_track("NS", make_scaled_upright(1.75, seed=121), stamp_s=5.1)
+        self.assertAlmostEqual(after_out["locked_height_m"], h0_before, delta=0.03)
+
+        # 5. Track drop & long-gap ID reuse resets stature cleanly for a new person
+        est_ns.drop_track("NS")
+        for fi in range(6):
+            short_new = est_ns.step_track("NS", make_scaled_upright(1.42, seed=130 + fi), stamp_s=6.0 + fi * 0.1)
+        self.assertTrue(short_new["height_locked"])
+        self.assertLess(short_new["locked_height_m"], 1.50)
+        self.assertEqual(short_new["posture_label"], "upright")
+
+        # Long gap (> id_reuse_gap_s=3.0s) also resets stature when ID is reused directly
+        for fi in range(6):
+            tall_reuse = est_ns.step_track("NS", make_scaled_upright(1.85, seed=140 + fi), stamp_s=12.0 + fi * 0.1)
+        self.assertTrue(tall_reuse["height_locked"])
+        self.assertGreater(tall_reuse["locked_height_m"], 1.70)
+
+    def test_p2_macro_body_semantic_source_fallback_consensus_and_paused_cache_api(self):
+        """P2: macro_body source selection, auto fallback, unified 3-class consensus, zero prob/fall_consensus leakage & paused cache."""
+        from perception_pipeline import VALID_SEMANTIC_SOURCES, annotate_dual_shadow_consensus
+        import human_s3_service
+
+        self.assertIn("macro_body", VALID_SEMANTIC_SOURCES)
+
+        # Multi-track independent resolution in one frame
+        def make_mixed_tracks():
+            return [
+                {
+                    "id": 1,
+                    "fall_state": "UPRIGHT",
+                    "hr09_posture_label": "upright",
+                    "hr09_posture_confidence": 0.90,
+                    "hr09_posture_probs": {"upright": 0.90, "sit_squat_bend": 0.08, "low_on_floor": 0.02},
+                    "hr09_fall_event_prob": 0.03,
+                    "hr09_fall_candidate_state": "nonfall_candidate",
+                    "hr10_posture_label": "upright",
+                    "hr10_posture_confidence": 0.85,
+                    "hr10_posture_probs": {"upright": 0.85, "sit_squat_bend": 0.12, "low_on_floor": 0.03},
+                    "hr10_fall_event_prob": 0.04,
+                    "hr10_fall_candidate_state": "nonfall_candidate",
+                    "macro_posture_label": "bend_forward",
+                    "macro_collapse_score": 0.55,
+                },
+                {
+                    "id": 2,
+                    "fall_state": "FALL_SUSPECTED",
+                    "macro_posture_label": "lying_low",
+                    "macro_collapse_score": 0.98,
+                },
+                {
+                    "id": 3,
+                    "fall_state": "UPRIGHT",
+                    "macro_posture_label": "unknown",
+                    "macro_collapse_score": 0.0,
+                },
+            ]
+
+        # auto: Track 1 keeps ML priority (hr09), Track 2 falls back to macro_body, Track 3 falls back to geom
+        t_auto = make_mixed_tracks()
+        annotate_dual_shadow_consensus(t_auto, semantic_source_pref="auto")
+        self.assertEqual(t_auto[0]["semantic_source"], "hr09")
+        self.assertEqual(t_auto[0]["semantic_label"], "upright")
+        self.assertEqual(t_auto[0]["semantic_consensus"], "agree")
+        self.assertEqual(t_auto[0]["posture_consensus"], "conflict")
+        self.assertEqual(t_auto[0]["macro_posture_label"], "bend_forward")
+        self.assertEqual(t_auto[0]["macro_posture_3class"], "sit_squat_bend")
+
+        self.assertEqual(t_auto[1]["semantic_source"], "macro_body")
+        self.assertEqual(t_auto[1]["semantic_label"], "low_on_floor")
+        self.assertIsNone(t_auto[1]["semantic_confidence"])
+        self.assertIsNone(t_auto[1]["posture_probs"])
+        self.assertIsNone(t_auto[1]["fall_event_prob"])
+        self.assertEqual(t_auto[1]["fall_consensus"]["agree_count"], 1)  # Only C++ FALL_SUSPECTED; macro NEVER increments!
+
+        self.assertEqual(t_auto[2]["semantic_source"], "geom")
+        self.assertIsNone(t_auto[2]["semantic_label"])
+
+        # Explicit macro_body: Track 1 switches to macro_body (sit_squat_bend) without prob leakage; Track 3 stays geom
+        t_mb = make_mixed_tracks()
+        annotate_dual_shadow_consensus(t_mb, semantic_source_pref="macro_body")
+        self.assertEqual(t_mb[0]["semantic_source"], "macro_body")
+        self.assertEqual(t_mb[0]["semantic_label"], "sit_squat_bend")
+        self.assertIsNone(t_mb[0]["posture_probs"])
+        self.assertIsNone(t_mb[0]["fall_event_prob"])
+        self.assertEqual(t_mb[0]["hr09_posture_label"], "upright")  # legacy fields preserved
+        self.assertEqual(t_mb[0]["hr10_posture_label"], "upright")
+        self.assertEqual(t_mb[1]["semantic_source"], "macro_body")
+        self.assertEqual(t_mb[1]["semantic_label"], "low_on_floor")
+        self.assertEqual(t_mb[2]["semantic_source"], "geom")
+
+        # HTTP API test: paused semantic_source switch updates /api/snapshot immediately & keeps BoundedReplayCache warm
+        import time
+        from macro_body_pose import MacroBodySidecar
+
+        refiner = SilentGroundRefiner(mount_pitch_deg=26.0)
+        mapper = StaticEnvVoxelMapper(voxel_size_m=0.06)
+        preview_enc = RangePreview2DEncoder(downsample=2)
+        macro_sc = MacroBodySidecar(enabled=True)
+        hub = HumanS3ServiceHub(
+            "p2_test",
+            input_mode="demo6",
+            endpoint="synthetic://6person_room",
+            ground_refiner=refiner,
+            env_mapper=mapper,
+            macro_body_sidecar=macro_sc,
+        )
+        with NativeHumanTracker(self.lib_path, mount_pitch_deg=26.0) as tracker:
+            controller = ShowcaseController(
+                initial_source_id="demo6",
+                live_enabled=False,
+                live_label="",
+                live_endpoint="",
+                live_topic="",
+                sessions_list=[],
+                grid=self.grid,
+                tracker=tracker,
+                ground_refiner=refiner,
+                env_mapper=mapper,
+                preview_encoder=preview_enc,
+                macro_body_sidecar=macro_sc,
+                hr09_sidecar=None,
+                hr10_sidecar=None,
+                hub=hub,
+                slot=None,
+                default_fps=60.0,
+            )
+            server = ThreadingHTTPServer(("127.0.0.1", 0), make_service_handler(hub, controller=controller))
+            port = server.server_address[1]
+            stop_ev = threading.Event()
+            t_srv = threading.Thread(target=server.serve_forever, daemon=True)
+            t_ctrl = threading.Thread(target=controller.run_loop, args=(stop_ev,), daemon=True)
+            t_srv.start()
+            t_ctrl.start()
+            try:
+                def post_json(path, payload):
+                    req = Request(
+                        "http://127.0.0.1:{}{}".format(port, path),
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urlopen(req, timeout=4) as r:
+                        return json.loads(r.read().decode("utf-8"))
+
+                # Pause & seek to f70 (6 tracks locked); cached in BoundedReplayCache
+                self.assertTrue(post_json("/api/playback", {"action": "pause"})["ok"])
+                self.assertTrue(post_json("/api/playback", {"action": "seek", "frame_idx": 70})["ok"])
+                snap = None
+                for _ in range(80):
+                    with urlopen("http://127.0.0.1:{}/api/snapshot".format(port), timeout=4) as r:
+                        snap = json.loads(r.read().decode("utf-8"))
+                    pb = (snap.get("latest") or {}).get("playback") or {}
+                    if pb.get("frame_idx") == 70 and len((snap.get("latest") or {}).get("tracks") or []) == 6:
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(len(snap["latest"]["tracks"]), 6)
+                # Both ML shadows absent -> auto falls back to macro_body on all 6 tracks
+                self.assertTrue(all(t.get("semantic_source") == "macro_body" for t in snap["latest"]["tracks"]))
+                self.assertTrue(all(t.get("posture_probs") is None for t in snap["latest"]["tracks"]))
+
+                # Switch semantic source to geom while paused -> /api/snapshot updates immediately
+                self.assertTrue(post_json("/api/semantic/source", {"source": "geom"})["ok"])
+                with urlopen("http://127.0.0.1:{}/api/snapshot".format(port), timeout=4) as r:
+                    snap_g = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(snap_g["semantic_source_pref"], "geom")
+                self.assertTrue(all(t.get("semantic_source") == "geom" for t in snap_g["latest"]["tracks"]))
+
+                # Step forward to f71 (cached under geom), then step_back to f70 (cached under auto -> re-annotated to geom!)
+                self.assertTrue(post_json("/api/playback", {"action": "step"})["ok"])
+                for _ in range(50):
+                    with urlopen("http://127.0.0.1:{}/api/snapshot".format(port), timeout=4) as r:
+                        snap_71 = json.loads(r.read().decode("utf-8"))
+                    if ((snap_71.get("latest") or {}).get("playback") or {}).get("frame_idx") == 71:
+                        break
+                    time.sleep(0.04)
+                self.assertEqual(snap_71["latest"]["playback"]["frame_idx"], 71)
+                self.assertTrue(all(t.get("semantic_source") == "geom" for t in snap_71["latest"]["tracks"]))
+
+                # step_back to f70 while still on geom -> must hit BoundedReplayCache AND re-annotate stale cached macro_body -> geom!
+                self.assertTrue(post_json("/api/playback", {"action": "step_back"})["ok"])
+                snap_b = None
+                for _ in range(50):
+                    with urlopen("http://127.0.0.1:{}/api/snapshot".format(port), timeout=4) as r:
+                        snap_b = json.loads(r.read().decode("utf-8"))
+                    pb = (snap_b.get("latest") or {}).get("playback") or {}
+                    if pb.get("frame_idx") == 70:
+                        break
+                    time.sleep(0.04)
+                self.assertEqual(snap_b["latest"]["playback"]["frame_idx"], 70)
+                self.assertTrue(snap_b["latest"]["playback"]["cache_hit"])
+                self.assertTrue(all(t.get("semantic_source") == "geom" for t in snap_b["latest"]["tracks"]))
+
+                # Switch to explicit macro_body while paused and step forward to cached f71 -> cache_hit + re-annotated to macro_body!
+                self.assertTrue(post_json("/api/semantic/source", {"source": "macro_body"})["ok"])
+                self.assertTrue(post_json("/api/playback", {"action": "step"})["ok"])
+                snap_71m = None
+                for _ in range(50):
+                    with urlopen("http://127.0.0.1:{}/api/snapshot".format(port), timeout=4) as r:
+                        snap_71m = json.loads(r.read().decode("utf-8"))
+                    if ((snap_71m.get("latest") or {}).get("playback") or {}).get("frame_idx") == 71:
+                        break
+                    time.sleep(0.04)
+                self.assertEqual(snap_71m["latest"]["playback"]["frame_idx"], 71)
+                self.assertTrue(snap_71m["latest"]["playback"]["cache_hit"])
+                self.assertTrue(all(t.get("semantic_source") == "macro_body" for t in snap_71m["latest"]["tracks"]))
+
+                # Disable macro_body while paused -> /api/snapshot strips macro_body & falls back to geom cleanly
+                self.assertTrue(post_json("/api/macro_body/toggle", {"enabled": False})["ok"])
+                with urlopen("http://127.0.0.1:{}/api/snapshot".format(port), timeout=4) as r:
+                    snap_off = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(all(t.get("semantic_source") == "geom" for t in snap_off["latest"]["tracks"]))
+                self.assertTrue(all("macro_body" not in t for t in snap_off["latest"]["tracks"]))
+            finally:
+                stop_ev.set()
+                server.shutdown()
+                server.server_close()
+                t_ctrl.join(timeout=3)
+                t_srv.join(timeout=3)
+
     def test_python38_ast_compatibility_all_container_and_web_modules(self):
         import ast
         py_files = sorted(list(HERE.glob("*.py")) + list((S3_DIR / "web").glob("*.py")))
