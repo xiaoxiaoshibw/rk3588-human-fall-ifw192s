@@ -1,25 +1,72 @@
 """Sync, backup, build, deploy, and live-verify RK3588 lidar-human-s3 (:8896) 3D container.
 
-Strictly touches ONLY the lidar-human-s3 service and /home/wel/.local/opt/lidar-rk3588/env_maps/.
+Strictly touches ONLY the lidar-human-s3 service and its environment map directory.
 Leaves slam-localization, lidar-human-fall, lidar-bird, network, data/, and junctions untouched.
 """
+import inspect
 import json
+import os
+import re
+import uuid
 from pathlib import Path
 import subprocess
 import sys
 import time
 from urllib.request import Request, urlopen
 
-HOST = "wel@192.168.31.58"
-BOARD_IP = "192.168.31.58"
-REMOTE_REPO = "/home/wel/.local/opt/lidar-rk3588/repo"
+HOST = os.getenv("HUMAN_S3_SSH_HOST", "")
+BOARD_IP = os.getenv("HUMAN_S3_BOARD_HOST", HOST.split("@")[-1])
+REMOTE_ROOT = os.getenv("HUMAN_S3_REMOTE_ROOT", "").rstrip("/")
+REMOTE_REPO = REMOTE_ROOT + "/repo"
 REMOTE_STACK = REMOTE_REPO + "/deploy/rk3588_containers"
-REMOTE_ENV_MAPS = "/home/wel/.local/opt/lidar-rk3588/env_maps"
+REMOTE_ENV_MAPS = REMOTE_ROOT + "/env_maps"
 
 HERE = Path(__file__).resolve().parent
 S3_DIR = HERE.parent
 REPO_ROOT = S3_DIR.parent.parent
-EVIDENCE_DIR = REPO_ROOT / "docs" / "evidence" / "2026-11-28_env_model_multiperson_3d"
+AUDIT_DIR = REPO_ROOT / "docs" / "evidence" / "2026-11-28_env_model_multiperson_3d"
+
+
+def validate_target(host, board, root):
+    if not re.fullmatch(r"(?:[A-Za-z0-9_][A-Za-z0-9_.-]*@)?[A-Za-z0-9][A-Za-z0-9.-]*", host):
+        raise ValueError("Set HUMAN_S3_SSH_HOST to [user@]hostname")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", board):
+        raise ValueError("Invalid HUMAN_S3_BOARD_HOST")
+    if not re.fullmatch(r"(/[A-Za-z0-9_.-]+)+", root) or set(root.split("/")) & {".", ".."}:
+        raise ValueError("Set HUMAN_S3_REMOTE_ROOT to an absolute installation path")
+
+
+def build_inputs():
+    # Only accept the simple COPY <file> <destination> format used by this image.
+    for line in (HERE / "Dockerfile").read_text(encoding="utf-8").splitlines():
+        if line.startswith("COPY "):
+            _, name, _ = line.split()
+            path = REPO_ROOT / name
+            path.resolve().relative_to(S3_DIR)
+            if not path.is_file():
+                raise FileNotFoundError(path)
+            yield path, REMOTE_REPO + "/" + name
+    for name in ("Dockerfile", "Dockerfile.dockerignore"):
+        yield HERE / name, REMOTE_STACK + "/human_s3/" + name
+
+
+def backup_plan(run_id):
+    tag = "lidar-human-s3:backup-" + run_id
+    backup = ".backup-" + run_id
+    command = (
+        f'set -e; cd {REMOTE_STACK}; umask 077; mkdir {backup}; '
+        f'cp docker-compose.yml .env {backup}/; '
+        'image=$(docker inspect --type container --format "{{.Image}}" lidar-human-s3); '
+        f'docker tag "$image" {tag}'
+    )
+    rollback = [
+        "set -e", "cd " + REMOTE_STACK,
+        f"cp {backup}/docker-compose.yml {backup}/.env .",
+        f"docker tag {tag} lidar-human-s3:latest",
+        "if docker compose version >/dev/null 2>&1; then compose='docker compose'; else compose=docker-compose; fi",
+        "$compose up -d --no-build --no-deps --force-recreate lidar-human-s3",
+    ]
+    return command, rollback
 
 
 def run_cmd(cmd, *, check=True, stdin_text=None):
@@ -57,104 +104,88 @@ def snapshot_containers():
     return rows
 
 
-def deploy_and_verify():
-    EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
-    before_ps = snapshot_containers()
-    print("BEFORE containers:", json.dumps(before_ps, ensure_ascii=False), flush=True)
+def patch_stack(root):
+    # This function also runs standalone via SSH on the board.
+    import re
+    from pathlib import Path
 
-    # 1. Create remote dirs & backup compose, .env, and previous image tag (never overwrite existing backup tag!)
-    ssh(
-        "mkdir -p {repo}/firmware/esp32s3_human/web/vendor {stack}/human_s3 {env_maps} && "
-        "cp -n {stack}/docker-compose.yml {stack}/docker-compose.yml.bak_20261128_pre_env3d || true; "
-        "cp -n {stack}/.env {stack}/.env.bak_20261128_pre_env3d || true; "
-        "if ! docker image inspect lidar-human-s3:pre_env3d >/dev/null 2>&1; then "
-        "  docker tag lidar-human-s3:latest lidar-human-s3:pre_env3d 2>/dev/null || true; "
-        "fi".format(
-            repo=REMOTE_REPO, stack=REMOTE_STACK, env_maps=REMOTE_ENV_MAPS
+    stack = Path(root) / "repo/deploy/rk3588_containers"
+    compose_p = stack / 'docker-compose.yml'
+    original = compose_p.read_text(encoding="utf-8")
+    match = re.search(r"(?m)^  lidar-human-s3:[ \t]*(?:#.*)?$", original)
+    if not match:
+        raise ValueError("Expected a two-space indented lidar-human-s3 service")
+    start = match.end()
+    end_match = re.search(r"(?m)^ {0,2}[^ #\n]", original[start:])
+    end = start + end_match.start() if end_match else len(original)
+    text = original[start:end]
+    if 'HUMAN_S3_ENV_MAP_DIR' not in text:
+        old_env = '      HUMAN_S3_INPUT_TOPIC: ${HUMAN_S3_INPUT_TOPIC:-/innolidar_points}'
+        new_env = (
+            '      HUMAN_S3_INPUT_TOPIC: ${HUMAN_S3_INPUT_TOPIC:-/innolidar_points}\n'
+            '      HUMAN_S3_IMU_TOPIC: ${HUMAN_S3_IMU_TOPIC:-/inno_imu}\n'
+            '      HUMAN_S3_ENABLE_IMU: ${HUMAN_S3_ENABLE_IMU:-1}\n'
+            '      HUMAN_S3_ENV_MAP_DIR: ${HUMAN_S3_ENV_MAP_DIR:-/data/env_maps}\n'
+            '      HUMAN_S3_ENV_VOXEL_M: ${HUMAN_S3_ENV_VOXEL_M:-0.06}\n'
+            '      HUMAN_S3_HUMAN_VOXEL_M: ${HUMAN_S3_HUMAN_VOXEL_M:-0.05}'
         )
-    )
+        assert old_env in text, 'expected HUMAN_S3_INPUT_TOPIC anchor'
+        text = text.replace(old_env, new_env, 1)
+    if ':/data/env_maps' not in text:
+        old_vol = '      - /dev/serial/by-id:/dev/serial/by-id:ro'
+        new_vol = (
+            '      - /dev/serial/by-id:/dev/serial/by-id:ro\n'
+            '      - ${HUMAN_S3_ENV_MAP_HOST_DIR:-' + str(root) + '/env_maps}:/data/env_maps'
+        )
+        assert old_vol in text, 'expected serial volume anchor'
+        text = text.replace(old_vol, new_vol, 1)
 
-    # 2. Sync upgraded C++17 core, Python services, Dockerfile, and offline Three.js assets
-    file_map = [
-        (S3_DIR / "human_tracker.hpp", REMOTE_REPO + "/firmware/esp32s3_human/human_tracker.hpp"),
-        (S3_DIR / "human_tracker.cpp", REMOTE_REPO + "/firmware/esp32s3_human/human_tracker.cpp"),
-        (S3_DIR / "web" / "human_s3_web.py", REMOTE_REPO + "/firmware/esp32s3_human/web/human_s3_web.py"),
-        (S3_DIR / "web" / "human_s3_live.html", REMOTE_REPO + "/firmware/esp32s3_human/web/human_s3_live.html"),
-        (S3_DIR / "web" / "vendor" / "three.min.js", REMOTE_REPO + "/firmware/esp32s3_human/web/vendor/three.min.js"),
-        (S3_DIR / "web" / "vendor" / "OrbitControls.js", REMOTE_REPO + "/firmware/esp32s3_human/web/vendor/OrbitControls.js"),
-        (S3_DIR / "web" / "vendor" / "human_s3_ui.css", REMOTE_REPO + "/firmware/esp32s3_human/web/vendor/human_s3_ui.css"),
-        (S3_DIR / "web" / "vendor" / "human_s3_lib.js", REMOTE_REPO + "/firmware/esp32s3_human/web/vendor/human_s3_lib.js"),
-        (S3_DIR / "web" / "vendor" / "human_s3_scene.js", REMOTE_REPO + "/firmware/esp32s3_human/web/vendor/human_s3_scene.js"),
-        (S3_DIR / "web" / "vendor" / "human_s3_charts.js", REMOTE_REPO + "/firmware/esp32s3_human/web/vendor/human_s3_charts.js"),
-        (S3_DIR / "web" / "vendor" / "human_s3_3d.js", REMOTE_REPO + "/firmware/esp32s3_human/web/vendor/human_s3_3d.js"),
-        (HERE / "Dockerfile", REMOTE_STACK + "/human_s3/Dockerfile"),
-        (HERE / "human_core_c_api.cpp", REMOTE_STACK + "/human_s3/human_core_c_api.cpp"),
-        (HERE / "foxglove_client.py", REMOTE_STACK + "/human_s3/foxglove_client.py"),
-        (HERE / "pointcloud_grid.py", REMOTE_STACK + "/human_s3/pointcloud_grid.py"),
-        (HERE / "world_leveling.py", REMOTE_STACK + "/human_s3/world_leveling.py"),
-        (HERE / "static_env_mapper.py", REMOTE_STACK + "/human_s3/static_env_mapper.py"),
-        (HERE / "preview_2d.py", REMOTE_STACK + "/human_s3/preview_2d.py"),
-        (HERE / "macro_body_pose.py", REMOTE_STACK + "/human_s3/macro_body_pose.py"),
-        (HERE / "hr09_shadow_adapter.py", REMOTE_STACK + "/human_s3/hr09_shadow_adapter.py"),
-        (HERE / "hr10_shadow_adapter.py", REMOTE_STACK + "/human_s3/hr10_shadow_adapter.py"),
-        (HERE / "session_catalog.py", REMOTE_STACK + "/human_s3/session_catalog.py"),
-        (HERE / "native_human_tracker.py", REMOTE_STACK + "/human_s3/native_human_tracker.py"),
-        (HERE / "synthetic_scenes.py", REMOTE_STACK + "/human_s3/synthetic_scenes.py"),
-        (HERE / "perception_pipeline.py", REMOTE_STACK + "/human_s3/perception_pipeline.py"),
-        (HERE / "showcase_controller.py", REMOTE_STACK + "/human_s3/showcase_controller.py"),
-        (HERE / "human_s3_service.py", REMOTE_STACK + "/human_s3/human_s3_service.py"),
+
+    env_p = stack / '.env'
+    env_text = env_p.read_text(encoding='utf-8')
+    additions = [
+        'HUMAN_S3_IMU_TOPIC=/inno_imu',
+        'HUMAN_S3_ENABLE_IMU=1',
+        f'HUMAN_S3_ENV_MAP_HOST_DIR={root}/env_maps',
+        'HUMAN_S3_ENV_VOXEL_M=0.06',
+        'HUMAN_S3_HUMAN_VOXEL_M=0.05',
     ]
+    for line in additions:
+        key = line.split('=')[0] + '='
+        if not any(row.strip().startswith(key) for row in env_text.splitlines()):
+            if not env_text.endswith('\n'):
+                env_text += '\n'
+            env_text += line + '\n'
+    compose_p.write_text(original[:start] + text + original[end:], encoding='utf-8')
+    env_p.write_text(env_text, encoding='utf-8')
+    print("PATCH_COMPOSE_ENV_OK")
+
+
+def deploy_and_verify():
+    validate_target(HOST, BOARD_IP, REMOTE_ROOT)
+    audit = os.getenv("HUMAN_S3_BROWSER_AUDIT") == "1"
+    if audit:
+        from playwright.sync_api import sync_playwright
+        sys.path.insert(0, str(AUDIT_DIR))
+        import run_benchmarks_and_audit as rba
+
+    file_map = list(build_inputs())
+    run_id = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:8]
+    evidence = REPO_ROOT / "docs" / "evidence" / ("human_s3_" + run_id)
+    evidence.mkdir(parents=True)
+    before_ps = snapshot_containers()
+    backup, rollback = backup_plan(run_id)
+    ssh(backup)
+    (evidence / "rollback.sh").write_text("\n".join(rollback) + "\n", encoding="utf-8")
+    print("Rollback script for remote shell:", evidence / "rollback.sh", flush=True)
+    dirs = sorted({dst.rsplit("/", 1)[0] for _, dst in file_map} | {REMOTE_ENV_MAPS})
+    ssh("mkdir -p " + " ".join(dirs))
     for src, dst in file_map:
-        assert src.is_file(), "Missing local file: {}".format(src)
         scp(src, dst)
     print("Synced {} files to RK3588.".format(len(file_map)), flush=True)
 
     # 3. Patch ONLY lidar-human-s3 service block in docker-compose.yml & .env idempotently
-    patch_py = r"""
-from pathlib import Path
-stack = Path('/home/wel/.local/opt/lidar-rk3588/repo/deploy/rk3588_containers')
-compose_p = stack / 'docker-compose.yml'
-text = compose_p.read_text(encoding='utf-8')
-if 'HUMAN_S3_ENV_MAP_DIR' not in text:
-    old_env = '      HUMAN_S3_INPUT_TOPIC: ${HUMAN_S3_INPUT_TOPIC:-/innolidar_points}'
-    new_env = (
-        '      HUMAN_S3_INPUT_TOPIC: ${HUMAN_S3_INPUT_TOPIC:-/innolidar_points}\n'
-        '      HUMAN_S3_IMU_TOPIC: ${HUMAN_S3_IMU_TOPIC:-/inno_imu}\n'
-        '      HUMAN_S3_ENABLE_IMU: ${HUMAN_S3_ENABLE_IMU:-1}\n'
-        '      HUMAN_S3_ENV_MAP_DIR: ${HUMAN_S3_ENV_MAP_DIR:-/data/env_maps}\n'
-        '      HUMAN_S3_ENV_VOXEL_M: ${HUMAN_S3_ENV_VOXEL_M:-0.06}\n'
-        '      HUMAN_S3_HUMAN_VOXEL_M: ${HUMAN_S3_HUMAN_VOXEL_M:-0.05}'
-    )
-    assert old_env in text, 'expected HUMAN_S3_INPUT_TOPIC anchor'
-    text = text.replace(old_env, new_env, 1)
-if ':/data/env_maps' not in text:
-    old_vol = '      - /dev/serial/by-id:/dev/serial/by-id:ro'
-    new_vol = (
-        '      - /dev/serial/by-id:/dev/serial/by-id:ro\n'
-        '      - ${HUMAN_S3_ENV_MAP_HOST_DIR:-/home/wel/.local/opt/lidar-rk3588/env_maps}:/data/env_maps'
-    )
-    assert old_vol in text, 'expected serial volume anchor'
-    text = text.replace(old_vol, new_vol, 1)
-compose_p.write_text(text, encoding='utf-8')
-
-env_p = stack / '.env'
-env_text = env_p.read_text(encoding='utf-8')
-additions = [
-    'HUMAN_S3_IMU_TOPIC=/inno_imu',
-    'HUMAN_S3_ENABLE_IMU=1',
-    'HUMAN_S3_ENV_MAP_HOST_DIR=/home/wel/.local/opt/lidar-rk3588/env_maps',
-    'HUMAN_S3_ENV_VOXEL_M=0.06',
-    'HUMAN_S3_HUMAN_VOXEL_M=0.05',
-]
-for line in additions:
-    key = line.split('=')[0] + '='
-    if key not in env_text:
-        if not env_text.endswith('\n'):
-            env_text += '\n'
-        env_text += line + '\n'
-env_p.write_text(env_text, encoding='utf-8')
-print('PATCH_COMPOSE_ENV_OK')
-"""
+    patch_py = inspect.getsource(patch_stack) + f"\npatch_stack({REMOTE_ROOT!r})\n"
     res_patch = ssh("python3 -", stdin_text=patch_py)
     print(res_patch.stdout.strip(), flush=True)
 
@@ -169,7 +200,7 @@ print('PATCH_COMPOSE_ENV_OK')
     ).format(stack=REMOTE_STACK)
     print("Building & starting lidar-human-s3 on RK3588...", flush=True)
     res_build = ssh(build_cmd)
-    (EVIDENCE_DIR / "RK3588_BUILD_DEPLOY.log").write_text(
+    (evidence / "RK3588_BUILD_DEPLOY.log").write_text(
         res_build.stdout + "\n--- STDERR ---\n" + res_build.stderr, encoding="utf-8"
     )
     print("Build/deploy finished. Checking container health...", flush=True)
@@ -282,27 +313,20 @@ print('PATCH_COMPOSE_ENV_OK')
         "save_result": save_res,
         "remote_env_maps_ls": ls_maps,
         "docker_stats": docker_stats,
-        "rollback_commands": [
-            "cd /home/wel/.local/opt/lidar-rk3588/repo/deploy/rk3588_containers",
-            "cp docker-compose.yml.bak_20261128_pre_env3d docker-compose.yml",
-            "cp .env.bak_20261128_pre_env3d .env",
-            "docker tag lidar-human-s3:pre_env3d lidar-human-s3:latest",
-            "docker compose up -d --no-deps --force-recreate lidar-human-s3",
-        ],
+        "rollback_commands": rollback,
     }
-    (EVIDENCE_DIR / "RK3588_LIVE_DEPLOY_VERIFY.json").write_text(
+    (evidence / "RK3588_LIVE_DEPLOY_VERIFY.json").write_text(
         json.dumps(live_report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
     print("RK3588 LIVE FINAL HEALTH:", json.dumps(steady_samples[-1], ensure_ascii=False), flush=True)
     print("RK3588 ENV MAP SAVE:", json.dumps(save_res, ensure_ascii=False), flush=True)
     print("RK3588 DOCKER STATS:\n" + docker_stats, flush=True)
 
-    # 6. 1920x1080 real browser audit directly against http://192.168.31.58:8896/
-    from playwright.sync_api import sync_playwright
-    sys.path.insert(0, str(EVIDENCE_DIR))
-    import run_benchmarks_and_audit as rba
+    if not audit:
+        print("Live verification complete. Optional browser audit skipped.", flush=True)
+        return
 
-    shots_dir = EVIDENCE_DIR / "screenshots"
+    shots_dir = evidence / "screenshots"
     shots_dir.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as pw:
         live_browser = rba._audit_page(
@@ -332,7 +356,7 @@ print('PATCH_COMPOSE_ENV_OK')
         "live_8896_iso": live_browser,
         "live_8896_overview": live_browser_overview,
     }
-    (EVIDENCE_DIR / "BROWSER_LIVE_RK3588_AUDIT.json").write_text(
+    (evidence / "BROWSER_LIVE_RK3588_AUDIT.json").write_text(
         json.dumps(browser_report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
     print("RK3588 BROWSER AUDIT:", json.dumps({

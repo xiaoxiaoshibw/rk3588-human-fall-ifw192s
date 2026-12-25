@@ -1,0 +1,31 @@
+name: Human S3 container
+on:
+  push:
+    paths: ['firmware/esp32s3_human/**', '.github/workflows/human-s3.yml']
+  pull_request:
+    paths: ['firmware/esp32s3_human/**', '.github/workflows/human-s3.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and verify C++ tracker and Python imports
+        run: |
+          docker build --build-arg BASE_IMAGE=ubuntu:22.04 \
+            -f firmware/esp32s3_human/rk3588_container/Dockerfile -t human-s3:ci .
+          docker run --rm human-s3:ci --help
+          docker run -d --name smoke -e HUMAN_S3_INPUT_MODE=demo6 human-s3:ci
+          trap 'docker logs smoke; docker rm -f smoke' EXIT
+          for i in {1..30}; do
+            if docker exec smoke python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8896/healthz', timeout=2).read()"; then
+              exit 0
+            fi
+            sleep 1
+          done
+          exit 1

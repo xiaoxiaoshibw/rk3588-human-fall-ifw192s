@@ -5,7 +5,7 @@
 #
 # Offline RK3588 build reusing existing local slam-localization:noetic image (already has g++, python3.8, numpy):
 #   docker build --build-arg BASE_IMAGE=slam-localization:noetic \
-#     -f deploy/rk3588_containers/human_s3/Dockerfile -t lidar-human-s3:latest .
+#     -f firmware/esp32s3_human/rk3588_container/Dockerfile -t lidar-human-s3:latest .
 ARG BASE_IMAGE=slam-localization:noetic
 FROM ${BASE_IMAGE}
 
@@ -29,7 +29,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     HUMAN_S3_TRACKER_LIB=/app/libhuman_tracker.so \
     HUMAN_S3_AZIMUTH_CSV=/config/calibration/ifw192s_azimuth_192x256.csv \
     HUMAN_S3_ELEVATION_CSV=/config/calibration/ifw192s_elevation_192x256.csv \
-    HUMAN_S3_SERIAL_PORT=/dev/serial/by-id/usb-1a86_USB_Single_Serial_54E2025778-if00 \
+    HUMAN_S3_SERIAL_PORT=/dev/ttyACM0 \
     HUMAN_S3_CALIBRATION_BIN=/config/s3_runtime/calibration_sdk_geometry.bin \
     HUMAN_S3_VENDOR_DIR=/config/s3_runtime/vendor
 
@@ -45,22 +45,28 @@ COPY firmware/esp32s3_human/human_tracker.hpp /app/core/human_tracker.hpp
 COPY firmware/esp32s3_human/human_tracker.cpp /app/core/human_tracker.cpp
 COPY firmware/esp32s3_human/web/human_s3_web.py /app/human_s3_web.py
 COPY firmware/esp32s3_human/web/human_s3_live.html /app/human_s3_live.html
-COPY firmware/esp32s3_human/web/vendor/ /app/vendor/
-COPY deploy/rk3588_containers/human_s3/human_core_c_api.cpp /app/human_core_c_api.cpp
-COPY deploy/rk3588_containers/human_s3/foxglove_client.py /app/foxglove_client.py
-COPY deploy/rk3588_containers/human_s3/pointcloud_grid.py /app/pointcloud_grid.py
-COPY deploy/rk3588_containers/human_s3/world_leveling.py /app/world_leveling.py
-COPY deploy/rk3588_containers/human_s3/static_env_mapper.py /app/static_env_mapper.py
-COPY deploy/rk3588_containers/human_s3/preview_2d.py /app/preview_2d.py
-COPY deploy/rk3588_containers/human_s3/macro_body_pose.py /app/macro_body_pose.py
-COPY deploy/rk3588_containers/human_s3/hr09_shadow_adapter.py /app/hr09_shadow_adapter.py
-COPY deploy/rk3588_containers/human_s3/hr10_shadow_adapter.py /app/hr10_shadow_adapter.py
-COPY deploy/rk3588_containers/human_s3/session_catalog.py /app/session_catalog.py
-COPY deploy/rk3588_containers/human_s3/native_human_tracker.py /app/native_human_tracker.py
-COPY deploy/rk3588_containers/human_s3/synthetic_scenes.py /app/synthetic_scenes.py
-COPY deploy/rk3588_containers/human_s3/perception_pipeline.py /app/perception_pipeline.py
-COPY deploy/rk3588_containers/human_s3/showcase_controller.py /app/showcase_controller.py
-COPY deploy/rk3588_containers/human_s3/human_s3_service.py /app/human_s3_service.py
+COPY firmware/esp32s3_human/web/vendor/OrbitControls.js /app/vendor/OrbitControls.js
+COPY firmware/esp32s3_human/web/vendor/human_s3_3d.js /app/vendor/human_s3_3d.js
+COPY firmware/esp32s3_human/web/vendor/human_s3_charts.js /app/vendor/human_s3_charts.js
+COPY firmware/esp32s3_human/web/vendor/human_s3_lib.js /app/vendor/human_s3_lib.js
+COPY firmware/esp32s3_human/web/vendor/human_s3_scene.js /app/vendor/human_s3_scene.js
+COPY firmware/esp32s3_human/web/vendor/human_s3_ui.css /app/vendor/human_s3_ui.css
+COPY firmware/esp32s3_human/web/vendor/three.min.js /app/vendor/three.min.js
+COPY firmware/esp32s3_human/rk3588_container/human_core_c_api.cpp /app/human_core_c_api.cpp
+COPY firmware/esp32s3_human/rk3588_container/foxglove_client.py /app/foxglove_client.py
+COPY firmware/esp32s3_human/rk3588_container/pointcloud_grid.py /app/pointcloud_grid.py
+COPY firmware/esp32s3_human/rk3588_container/world_leveling.py /app/world_leveling.py
+COPY firmware/esp32s3_human/rk3588_container/static_env_mapper.py /app/static_env_mapper.py
+COPY firmware/esp32s3_human/rk3588_container/preview_2d.py /app/preview_2d.py
+COPY firmware/esp32s3_human/rk3588_container/macro_body_pose.py /app/macro_body_pose.py
+COPY firmware/esp32s3_human/rk3588_container/hr09_shadow_adapter.py /app/hr09_shadow_adapter.py
+COPY firmware/esp32s3_human/rk3588_container/hr10_shadow_adapter.py /app/hr10_shadow_adapter.py
+COPY firmware/esp32s3_human/rk3588_container/session_catalog.py /app/session_catalog.py
+COPY firmware/esp32s3_human/rk3588_container/native_human_tracker.py /app/native_human_tracker.py
+COPY firmware/esp32s3_human/rk3588_container/synthetic_scenes.py /app/synthetic_scenes.py
+COPY firmware/esp32s3_human/rk3588_container/perception_pipeline.py /app/perception_pipeline.py
+COPY firmware/esp32s3_human/rk3588_container/showcase_controller.py /app/showcase_controller.py
+COPY firmware/esp32s3_human/rk3588_container/human_s3_service.py /app/human_s3_service.py
 
 # Compile exact firmware/esp32s3_human C++17 core into native ARM64/x86_64 shared library.
 RUN g++ -O3 -std=c++17 -shared -fPIC -Wall -Wextra -Werror \

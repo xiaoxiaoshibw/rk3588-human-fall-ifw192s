@@ -571,11 +571,55 @@ class TestRK3588HumanS3Container(unittest.TestCase):
         self.assertEqual(st4["promoted_total"], len(floor_v) + len(wall_v) + len(wall_v2))
         self.assertEqual(st4["pending_promoted"], len(wall_v2))
 
-    def test_deploy_script_guards_rollback_tag_idempotently(self):
-        src = (HERE / "deploy_human_s3_3d.py").read_text(encoding="utf-8")
-        self.assertIn("docker image inspect lidar-human-s3:pre_env3d", src)
-        self.assertIn("cp -n {stack}/docker-compose.yml", src)
-        self.assertIn("cp -n {stack}/.env", src)
+    def test_deploy_inputs_and_target(self):
+        import deploy_human_s3_3d as deploy
+        deploy.validate_target("user@board", "board", "/opt/lidar")
+        for invalid in ("", "../repo", "/tmp/../root", "/tmp;ls", "/"):
+            with self.assertRaises(ValueError):
+                deploy.validate_target("user@board", "board", invalid)
+        with self.assertRaises(ValueError):
+            deploy.validate_target("-oProxyCommand=bad", "board", "/opt/lidar")
+        files = list(deploy.build_inputs())
+        self.assertTrue(all(src.is_file() for src, _ in files))
+        self.assertEqual([p.name for p, _ in files[-2:]], ["Dockerfile", "Dockerfile.dockerignore"])
+        sources = [p.relative_to(REPO_ROOT).as_posix() for p, _ in files[:-2]]
+        self.assertIn("firmware/esp32s3_human/rk3588_container/human_s3_service.py", sources)
+        self.assertEqual([dst for _, dst in files[:-2]], [deploy.REMOTE_REPO + "/" + s for s in sources])
+        self.assertEqual((HERE / "Dockerfile.dockerignore").read_text().splitlines(),
+                         ["**"] + ["!" + s for s in sources])
+
+    def test_compose_patch_is_scoped_and_repeatable(self):
+        from deploy_human_s3_3d import patch_stack
+        with tempfile.TemporaryDirectory() as root:
+            stack = Path(root) / "repo/deploy/rk3588_containers"
+            stack.mkdir(parents=True)
+            compose = stack / "docker-compose.yml"
+            env = stack / ".env"
+            env.write_text("HUMAN_S3_ENABLE_IMU=0\n")
+            block = ("    environment:\n      HUMAN_S3_INPUT_TOPIC: ${HUMAN_S3_INPUT_TOPIC:-/innolidar_points}\n"
+                     "    volumes:\n      - /dev/serial/by-id:/dev/serial/by-id:ro\n")
+            prefix = "services:\n  other:\n" + block
+            suffix = "  another:\n" + block
+            compose.write_text(prefix + "  lidar-human-s3:\n" + block + suffix)
+            patch_stack(root)
+            first = compose.read_text(), env.read_text()
+            self.assertTrue(first[0].startswith(prefix) and first[0].endswith(suffix))
+            self.assertEqual(first[0].count(":/data/env_maps"), 1)
+            self.assertIn(root + "/env_maps", first[1])
+            self.assertNotIn("HUMAN_S3_ENABLE_IMU=1", first[1])
+            patch_stack(root)
+            self.assertEqual(first, (compose.read_text(), env.read_text()))
+
+    def test_deploy_rollback_matches_each_release(self):
+        from deploy_human_s3_3d import backup_plan
+        for name in ("first", "second"):
+            command, rollback = backup_plan(name)
+            for token in (".backup-" + name, "lidar-human-s3:backup-" + name):
+                self.assertIn(token, command)
+                self.assertIn(token, " ".join(rollback))
+            self.assertIn("docker inspect --type container", command)
+            self.assertIn("--no-build", rollback[-1])
+            self.assertNotIn("|| true", command)
 
     def test_preview_2d_encoder_png_validity_and_empty_frame(self):
         enc = RangePreview2DEncoder(downsample=2)
